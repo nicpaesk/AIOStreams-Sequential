@@ -8,7 +8,7 @@ import { userScopeKey } from '../utils/user-scope.js';
 import { firstGenre } from '../utils/extras.js';
 import { shuffled } from '../utils/shuffle.js';
 import { viewId } from './ids.js';
-import { hasProgrammeVideos, isLeafEntry } from './dto.js';
+import { contentItemType, hasProgrammeVideos, isLeafEntry } from './dto.js';
 import type { LeafEvidence } from './dto.js';
 import type { Catalog, CollectionType } from './dto.js';
 
@@ -976,7 +976,9 @@ async function catalogKinds(
   catalog: Catalog
 ): Promise<ContentKind[] | undefined> {
   const userData = engine.getUserData();
-  if (!(await cachedEvidence(userData, catalog)))
+  // A collection may supply a required extra that has no library default.
+  // Never probe its source with an invalid, unfiltered request.
+  if (isBrowsable(catalog) && !(await cachedEvidence(userData, catalog)))
     await sniffEntryTypes(
       engine,
       userData,
@@ -991,7 +993,8 @@ export async function searchCatalogs(
   term: string,
   limit: number,
   kinds?: ContentKind[],
-  userData?: UserData
+  userData?: UserData,
+  itemTypes?: ReadonlySet<string> | null
 ): Promise<MetaPreview[]> {
   const wanted = kinds ? new Set(kinds) : null;
   if (wanted && !wanted.size) return [];
@@ -1012,13 +1015,18 @@ export async function searchCatalogs(
           types.some((t) => wanted.has(sniffedKind(t, evidence[i]!.leaves)))
         );
       });
-  return searchEach(
-    engine,
-    catalogs,
-    term,
-    limit,
-    (i) => !wanted || wanted.has(entryKind(i, leafEvidence))
-  );
+  return searchEach(engine, catalogs, term, limit, (item) => {
+    const kind = entryKind(item, leafEvidence);
+    if (wanted && !wanted.has(kind)) return false;
+    // Collections and movies share a search kind. Apply the more specific
+    // Jellyfin type before the limit, or one can fill the other's whole row.
+    const type = contentItemType(
+      item.type,
+      !!item.collection,
+      kind === 'movie'
+    );
+    return !itemTypes || itemTypes.has(type.toLowerCase());
+  });
 }
 
 export function searchPersonCatalogs(
@@ -1057,13 +1065,14 @@ async function searchEach(
           startIndex: 0,
           limit,
           search: term,
+          select: (items) => items.filter(keep),
           singlePage: true,
         })
       )
     )
   );
   const lists = results.map((r) =>
-    r.status === 'fulfilled' ? r.value.items.filter(keep) : []
+    r.status === 'fulfilled' ? r.value.items : []
   );
   const seen = new Set<string>();
   const out: MetaPreview[] = [];

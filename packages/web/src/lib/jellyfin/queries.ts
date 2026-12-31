@@ -158,6 +158,8 @@ const FILTERS: Record<ItemFilter, string> = {
 
 export interface ItemPagesOptions {
   pageSize?: number;
+  /** Discard a collection walk when its filter or part changes. */
+  temporary?: boolean;
   filter?: ItemFilter;
   types?: string;
   genreId?: string;
@@ -190,27 +192,31 @@ export function useItemPages(parentId: string, opts: ItemPagesOptions = {}) {
       opts.sortBy,
       opts.descending,
     ],
-    meta: { cache: 'home' },
+    ...(opts.temporary ? { gcTime: 0 } : { meta: { cache: 'home' } }),
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      client.get<BaseItemDtoQueryResult>('/Items', {
-        userId: user.Id,
-        ParentId: parentId,
-        StartIndex: pageParam,
-        Limit: pageParam ? pageSize : Math.min(pageSize, FIRST_PAGE),
-        IncludeItemTypes: opts.types,
-        GenreIds: opts.genreId,
-        Genres: opts.genre,
-        Recursive: opts.recursive,
-        Filters: opts.filter ? FILTERS[opts.filter] : undefined,
-        SortBy: opts.sortBy,
-        SortOrder: opts.sortBy
-          ? opts.descending
-            ? 'Descending'
-            : 'Ascending'
-          : undefined,
-        EnableTotalRecordCount: true,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      client.get<BaseItemDtoQueryResult>(
+        '/Items',
+        {
+          userId: user.Id,
+          ParentId: parentId,
+          StartIndex: pageParam,
+          Limit: pageParam ? pageSize : Math.min(pageSize, FIRST_PAGE),
+          IncludeItemTypes: opts.types,
+          GenreIds: opts.genreId,
+          Genres: opts.genre,
+          Recursive: opts.recursive,
+          Filters: opts.filter ? FILTERS[opts.filter] : undefined,
+          SortBy: opts.sortBy,
+          SortOrder: opts.sortBy
+            ? opts.descending
+              ? 'Descending'
+              : 'Ascending'
+            : undefined,
+          EnableTotalRecordCount: true,
+        },
+        signal
+      ),
     getNextPageParam: (last, pages) => {
       const loaded = pages.reduce((n, p) => n + (p.Items?.length ?? 0), 0);
       return last.Items?.length && loaded < (last.TotalRecordCount ?? 0)
@@ -358,14 +364,17 @@ export function defaultGenre(
   );
 }
 
+export const SEARCH_LIMIT = 48;
+
 export function useSearch(
   term: string,
   types = 'Movie,Series',
-  enabled = true
+  enabled = true,
+  limit = SEARCH_LIMIT
 ) {
   const { client, user } = useSession();
   return useQuery({
-    queryKey: [...useKey(), 'search', types, term],
+    queryKey: [...useKey(), 'search', types, term, limit],
     meta: { cache: 'search' },
     queryFn: () =>
       client.get<BaseItemDtoQueryResult>('/Items', {
@@ -373,7 +382,7 @@ export function useSearch(
         SearchTerm: term,
         Recursive: true,
         IncludeItemTypes: types,
-        Limit: 48,
+        Limit: limit,
       }),
     enabled: enabled && term.length >= 2,
     placeholderData: keepPreviousData,

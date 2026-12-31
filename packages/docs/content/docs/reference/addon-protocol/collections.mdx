@@ -92,6 +92,17 @@ anything.
   serves that catalog under, and `addonId` is removed.
 </Callout>
 
+## Search
+
+A search catalog can mix titles and collections. Give each collection a stable id and include
+`collection: {}` on its search entry. The app shows it in the **Collections** row. When opened,
+its full `meta` supplies the members. The grid's **All**, **Unwatched** and **Watched** choices use
+the active profile's history across pages.
+
+For an on-demand list, reuse one source catalog with a required `genre` extra and no preset options.
+Set the source's `genre` on each collection and support `skip` for paging. Without a default genre
+the source stays out of the media server's libraries, and opening a card leaves Home unchanged.
+
 ## Art
 
 In the AIOStreams apps, a collection's `background` is a hero across the top of its page, under its

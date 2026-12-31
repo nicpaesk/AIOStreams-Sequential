@@ -23,10 +23,15 @@ import { useDebounce } from '@aiostreams/ui/hooks/debounce';
 import { tvLayout } from '@/lib/device';
 import { currentHost, haptic, type Hearing } from '@/lib/hosts';
 import { useAction } from '@/lib/input';
+import { usePageShown } from '@/lib/page-shown';
 import { useSession } from '@/lib/jellyfin/session';
 import { useServerInfo } from '@/lib/jellyfin/server-info';
 import type { JellyfinClient } from '@/lib/jellyfin/client';
-import { useSearch, useSearchSuggestions } from '@/lib/jellyfin/queries';
+import {
+  SEARCH_LIMIT,
+  useSearch,
+  useSearchSuggestions,
+} from '@/lib/jellyfin/queries';
 import {
   useLiveTvShown,
   useNow,
@@ -51,6 +56,11 @@ import { PeopleRow } from '@/components/media/people';
 
 const SUGGESTIONS = 5;
 const SEARCH_AFTER_MS = 1000;
+
+// A row should never show the previous term while the next search loads.
+function currentItems(result: ReturnType<typeof useSearch>) {
+  return result.isPlaceholderData ? [] : (result.data?.Items ?? []);
+}
 
 function nameWords(text: string): string[] {
   return (
@@ -77,23 +87,28 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   const link = React.useMemo(() => parseLink(typed), [typed]);
   const query = link || !typed ? '' : searched;
   const [combine] = useSetting(settings.interface.combineSearch);
-  // One search per kind, so neither fills the other's result limit.
-  const mixed = useSearch(query, 'Movie,Series', combine);
-  const movies = useSearch(query, 'Movie', !combine);
-  const shows = useSearch(query, 'Series', !combine);
+  // The same addon page can contain movies, series and collections. Ask
+  // once and partition it here. Stock Jellyfin has independent type searches.
+  const { stock } = useServerInfo();
+  const mixed = useSearch(
+    query,
+    stock ? 'Movie,Series' : 'Movie,Series,BoxSet',
+    !stock || combine,
+    stock ? SEARCH_LIMIT : 3 * SEARCH_LIMIT
+  );
+  const movies = useSearch(query, 'Movie', stock && !combine);
+  const shows = useSearch(query, 'Series', stock && !combine);
   const people = useSearch(query, 'Person');
   const live = useLiveTvShown();
   const channels = useSearch(query, 'TvChannel', live);
-  // A server's own library also finds these, where catalogs list none.
-  const { stock } = useServerInfo();
   const collections = useSearch(query, 'BoxSet', stock);
   const episodes = useSearch(query, 'Episode', stock);
-  const collectionItems = collections.isPlaceholderData
-    ? []
-    : (collections.data?.Items ?? []);
-  const episodeItems = episodes.isPlaceholderData
-    ? []
-    : (episodes.data?.Items ?? []);
+  const results = currentItems(mixed);
+  const collectionItems = stock
+    ? currentItems(collections)
+    : results.filter((item) => item.Type === 'BoxSet').slice(0, SEARCH_LIMIT);
+  const titles = results.filter((item) => item.Type !== 'BoxSet');
+  const episodeItems = stock ? currentItems(episodes) : [];
   const suggesting = typed !== chosen && !link;
   const suggestions = useSearchSuggestions(
     useDebounce(typed, 200),
@@ -112,12 +127,22 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   // A remote reaches the microphone in one press, and the keyboard only on Select.
   const voiceFirst = !!voice && tvLayout();
 
+  // The stack keeps Search mounted behind the opened page. The normal
+  // keyboard focus restoration skips links opened by a pointer.
+  const shown = usePageShown();
+  const opened = React.useRef<HTMLAnchorElement | null>(null);
+  React.useLayoutEffect(() => {
+    if (!shown) return;
+    opened.current?.focus({ preventScroll: true });
+    opened.current = null;
+  }, [shown]);
+
   // Keeps the term in the address, so back returns to the same results.
   React.useEffect(() => {
-    if (query !== initialTerm) {
+    if (shown && query !== initialTerm) {
       navigate(to.search(query), { replace: true });
     }
-  }, [query, initialTerm]);
+  }, [query, initialTerm, shown]);
 
   const hints =
     suggesting && typed.length >= 2
@@ -126,13 +151,22 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   useKeyboardCompletions(hints.map((h) => h.Name ?? '').filter(Boolean));
   const searching = query.length >= 2;
   // The kinds answer at different speeds, so a row never shows the last term.
-  const movieItems = movies.isPlaceholderData ? [] : (movies.data?.Items ?? []);
-  const showItems = shows.isPlaceholderData ? [] : (shows.data?.Items ?? []);
-  const moviesLoading = movies.isLoading || movies.isPlaceholderData;
-  const showsLoading = shows.isLoading || shows.isPlaceholderData;
+  const movieItems = stock
+    ? currentItems(movies)
+    : titles.filter((item) => item.Type === 'Movie').slice(0, SEARCH_LIMIT);
+  const showItems = stock
+    ? currentItems(shows)
+    : titles.filter((item) => item.Type === 'Series').slice(0, SEARCH_LIMIT);
+  const titleLoading = mixed.isLoading || mixed.isPlaceholderData;
+  const moviesLoading = stock
+    ? movies.isLoading || movies.isPlaceholderData
+    : titleLoading;
+  const showsLoading = stock
+    ? shows.isLoading || shows.isPlaceholderData
+    : titleLoading;
   // Only people the term names; a search also matches aliases and near spellings.
   const queryWords = nameWords(query);
-  const named = (people.isPlaceholderData ? [] : (people.data?.Items ?? []))
+  const named = currentItems(people)
     .map((person) => ({ person, words: nameWords(person.Name ?? '') }))
     .filter(({ words }) =>
       queryWords.every((q) => words.some((w) => w.startsWith(q)))
@@ -153,16 +187,15 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
       }))}
     />
   );
-  const channelItems = channels.isPlaceholderData
-    ? []
-    : (channels.data?.Items ?? []);
+  const channelItems = currentItems(channels);
   const loading =
-    (combine ? mixed.isLoading : moviesLoading || showsLoading) ||
+    (combine ? titleLoading : moviesLoading || showsLoading) ||
+    (stock && (collections.isLoading || episodes.isLoading)) ||
     people.isLoading ||
     people.isPlaceholderData;
   const found =
     (combine
-      ? !!mixed.data?.Items?.length || !!named.length
+      ? !!titles.length || !!named.length
       : !!movieItems.length || !!showItems.length || !!named.length) ||
     !!channelItems.length ||
     !!collectionItems.length ||
@@ -271,16 +304,19 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
           data-ui="search-results"
           className="space-y-8"
           onClickCapture={(e) => {
-            if ((e.target as HTMLElement).closest('a')) history.add(query);
+            const link = (e.target as HTMLElement).closest('a');
+            if (!link) return;
+            opened.current = link;
+            history.add(query);
           }}
         >
           <CardPreviewHost>
             {peopleFirst && peopleRow}
             {combine ? (
               <MixedGrid
-                items={mixed.data?.Items ?? []}
+                items={titles.slice(0, SEARCH_LIMIT)}
                 client={client}
-                loading={mixed.isLoading}
+                loading={titleLoading}
               />
             ) : (
               <>

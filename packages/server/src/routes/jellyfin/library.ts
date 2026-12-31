@@ -220,8 +220,15 @@ function hasUserFilters(req: Request): boolean {
 }
 
 /** Everything `select` reads, so one filter's walk cursor is never reused for another. */
-function filterShape(req: Request, types: Set<string> | null): string {
+function filterShape(
+  req: Request,
+  types: Set<string> | null,
+  ctx: JellyfinRequestContext
+): string {
   return [
+    // The configuration scope is shared by profiles. Their filtered offsets
+    // can differ even when every raw catalog page is identical.
+    hasUserFilters(req) ? ctx.watch.profile : '',
     types ? [...types].sort().join(',') : '',
     [...excludedTypes(req)].sort().join(','),
     qlist(req, 'Filters')
@@ -612,7 +619,7 @@ async function handleItems(
           startIndex,
           limit,
           exactTotal: isKodi(ctx) && wantsTotal(req),
-          cursorKey: `${ctx.scope()}|${filterShape(req, types)}|${canonicalDescriptor(pd)}`,
+          cursorKey: `${ctx.scope()}|${filterShape(req, types, ctx)}|${canonicalDescriptor(pd)}`,
           select: pageFilter(req, ctx, types, { parentId }),
           kinds: searchKindsFor(types),
           collectionsOnly: isBoxsetOnly(types),
@@ -785,7 +792,8 @@ async function handleItems(
         searchTerm,
         startIndex + limit,
         kinds,
-        ctx.userData
+        ctx.userData,
+        types
       );
       const items = filterByType(await itemsFromPreviews(ctx, previews), types);
       send(
@@ -803,7 +811,7 @@ async function handleItems(
       genre: genreFromId,
       search: searchTerm,
       exactTotal: isKodi(ctx) && wantsTotal(req),
-      cursorKey: `${ctx.scope()}|${filterShape(req, types)}`,
+      cursorKey: `${ctx.scope()}|${filterShape(req, types, ctx)}`,
       select: pageFilter(req, ctx, types, { parentId, catalog }),
       signal: untilClosed(res),
     });
@@ -822,7 +830,8 @@ async function handleItems(
         searchTerm,
         startIndex + limit,
         searchKindsFor(types),
-        ctx.userData
+        ctx.userData,
+        types
       ),
       types?.has('person')
         ? personResults(ctx, searchTerm, startIndex + limit)
@@ -1691,7 +1700,8 @@ async function hintItems(
       term,
       limit,
       kinds,
-      ctx.userData
+      ctx.userData,
+      types
     );
     return itemsFromPreviews(ctx, previews);
   }
