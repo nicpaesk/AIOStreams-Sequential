@@ -40,6 +40,8 @@ import type {
   AIOStreamsResponse,
 } from './types.js';
 import { buildStatistics } from './statistics.js';
+import { streamProcessors } from './processors.js';
+import type { StreamLookupOptions } from './types.js';
 import { precacheCache } from './caches.js';
 import {
   applyPosterModifications,
@@ -563,17 +565,23 @@ async function precacheNextEpisode(
     'pre-caching next episode'
   );
 
-  // Temporarily mutate userData to remove excludeUncached filter for background precache.
-  // Preserve original to restore after getStreams returns.
-  const originalUserData = ctx.userData;
+  // Precache searches all eligible providers, including uncached releases.
+  // Never replace the foreground episode, even while the next lookup is pending.
   const userData = structuredClone(ctx.userData);
   userData.excludeUncached = false;
   userData.groups = undefined;
   userData.dynamicAddonFetching = { enabled: false };
-  ctx.userData = userData;
-
-  const nextStreamsResponse = await getStreams(ctx, precacheId, type, true);
-  ctx.userData = originalUserData;
+  const background: AIOStreamsContext = {
+    ...ctx,
+    userData,
+    ...streamProcessors(userData),
+  };
+  const nextStreamsResponse = await getStreams(
+    background,
+    precacheId,
+    type,
+    true
+  );
 
   if (!nextStreamsResponse.success) {
     logger.error(
@@ -589,7 +597,9 @@ async function precacheNextEpisode(
   const selector =
     ctx.userData.precacheSelector || constants.DEFAULT_PRECACHE_SELECTOR;
   try {
-    const streamSelector = new StreamSelector(context.toExpressionContext());
+    const streamSelector = new StreamSelector(
+      (background.streamContext ?? context).toExpressionContext()
+    );
     selectedStreams = await streamSelector.select(nextStreams, selector);
     logger.debug(
       { selector, resultCount: selectedStreams.length },
@@ -714,7 +724,8 @@ export async function getStreams(
   ctx: AIOStreamsContext,
   id: string,
   type: string,
-  preCaching: boolean = false
+  preCaching: boolean = false,
+  lookup: StreamLookupOptions = {}
 ): Promise<StreamsResponse> {
   logger.debug({ type, id }, 'handling stream request');
   const statistics: { title: string; description: string; forced?: boolean }[] =
@@ -734,7 +745,9 @@ export async function getStreams(
   ctx.streamContext = context;
 
   const pipelineTtl = appConfig.resources.cache.pipeline.ttl;
-  const usePipelineCache = !preCaching && pipelineTtl > 0;
+  // The full response has no pre-limit candidates to resume a search from.
+  const usePipelineCache =
+    !preCaching && !lookup.capture && !lookup.previous && pipelineTtl > 0;
   // Hash the full userData: it captures everything the pipeline output depends
   // on
   let pipelineCacheKey = '';
@@ -742,7 +755,9 @@ export async function getStreams(
     pipelineCacheKey = `${getSimpleTextHash(
       JSON.stringify(ctx.userData)
     )}:${type}:${id}`;
-    const cached = await pipelineResultCache.get(pipelineCacheKey);
+    const cached = lookup.refresh
+      ? undefined
+      : await pipelineResultCache.get(pipelineCacheKey);
     if (cached !== undefined) {
       // The fetch pipeline that normally populates the context's backing fields
       // was skipped, so await the ones toFormatterContext()/toExpressionContext()
@@ -767,7 +782,15 @@ export async function getStreams(
     statistics: addonStatistics,
     dispositions,
     mediaInfoMs: fetcherMediaInfoMs,
-  } = await ctx.fetcher.fetch(supportedAddons, context);
+    sequential,
+  } = await ctx.fetcher.fetch(
+    supportedAddons,
+    context,
+    lookup.previous,
+    lookup.refresh,
+    !!lookup.capture
+  );
+  if (sequential) lookup.capture?.(sequential);
   const fetchMs = Date.now() - fetchStart;
 
   if (
@@ -866,7 +889,7 @@ export async function getStreams(
     }
   }
 
-  if (ctx.userData.precacheNextEpisode && !preCaching) {
+  if (ctx.userData.precacheNextEpisode && !preCaching && !lookup.previous) {
     let precache = false;
     const cacheKey = `precache-${type}-${id}-${userScopeKey(ctx.userData)}`;
     const cachedNextEpisode = await precacheCache.get(cacheKey, false);
@@ -892,7 +915,7 @@ export async function getStreams(
     }
   }
 
-  if (ctx.userData.preloadStreams?.enabled && !preCaching) {
+  if (ctx.userData.preloadStreams?.enabled && !preCaching && !lookup.previous) {
     let shouldPreload = true;
     if (appConfig.resources.preload.minInterval > 0) {
       const preloadCooldownKey = `preload-${type}-${id}-${userScopeKey(ctx.userData)}`;

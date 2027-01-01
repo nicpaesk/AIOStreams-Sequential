@@ -7,6 +7,11 @@ export * from './analytics/index.js';
 export * from './analytics/repository.js';
 export * from './tasks/index.js';
 export * from './main/types.js';
+export {
+  StaleGroupError,
+  type SequentialSnapshot,
+  type GroupTrace,
+} from './streams/fetcher.js';
 export * from './main/index.js';
 export * from './parser/index.js';
 export * from './formatters/index.js';

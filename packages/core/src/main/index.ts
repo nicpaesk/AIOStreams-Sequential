@@ -8,17 +8,13 @@ import {
 } from '../db/index.js';
 import { Cache, createLogger, IdParser, userScopeKey } from '../utils/index.js';
 import { withVariantSelector } from '../variants/runtime.js';
-import Proxifier from '../streams/proxifier.js';
-import StreamLimiter from '../streams/limiter.js';
-import {
-  StreamFetcher as Fetcher,
-  StreamFilterer as Filterer,
-  StreamSorter as Sorter,
-  StreamDeduplicator as Deduplicator,
-  StreamPrecomputer as Precomputer,
-  StreamContext,
-} from '../streams/index.js';
-import type { AIOStreamsContext, AIOStreamsOptions } from './types.js';
+import { streamProcessors } from './processors.js';
+import type { StreamContext } from '../streams/index.js';
+import type {
+  AIOStreamsContext,
+  AIOStreamsOptions,
+  StreamLookupOptions,
+} from './types.js';
 import { emptySetup, resolveSetup, withPublicIps } from './setup.js';
 import { sharedSetup } from './shared-setup.js';
 import {
@@ -45,8 +41,6 @@ export class AIOStreams {
   private ctx: AIOStreamsContext;
 
   constructor(userData: UserData, options?: AIOStreamsOptions) {
-    const filterer = new Filterer(userData);
-    const precomputer = new Precomputer(userData);
     this.ctx = {
       ...emptySetup(),
       userData,
@@ -58,14 +52,7 @@ export class AIOStreams {
         userData.variantSelectorLocation
       ),
       isInitialised: false,
-      proxifier: new Proxifier(userData),
-      limiter: new StreamLimiter(userData),
-      filterer,
-      precomputer,
-      fetcher: new Fetcher(userData, filterer, precomputer),
-      deduplicator: new Deduplicator(userData),
-      sorter: new Sorter(userData),
-      streamContext: null,
+      ...streamProcessors(userData),
     };
   }
 
@@ -92,9 +79,10 @@ export class AIOStreams {
   public async getStreams(
     id: string,
     type: string,
-    preCaching: boolean = false
+    preCaching: boolean = false,
+    lookup?: StreamLookupOptions
   ) {
-    return _getStreams(this.ctx, id, type, preCaching);
+    return _getStreams(this.ctx, id, type, preCaching, lookup);
   }
 
   public async getCatalog(

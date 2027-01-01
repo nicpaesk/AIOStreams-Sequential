@@ -17,6 +17,14 @@ import type {
 } from '../streams/index.js';
 import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
+import type { SequentialSnapshot } from '../streams/fetcher.js';
+
+export interface StreamLookupOptions {
+  refresh?: boolean;
+  previous?: SequentialSnapshot;
+  /** Internal state is never serialized in a public streams response. */
+  capture?: (snapshot: SequentialSnapshot) => void;
+}
 
 export interface AIOStreamsError {
   title?: string;
@@ -72,8 +80,7 @@ export interface AddonSetup {
 /**
  * Shared mutable context passed to all AIOStreams functions.
  * Owned by the AIOStreams class; passed into every module function.
- * `userData` is the only field that may be mutated at runtime
- * (precacheNextEpisode temporarily swaps it with a cloned copy).
+ * Background searches use their own stream processors and stream context.
  */
 export interface AIOStreamsContext extends AddonSetup {
   userData: UserData;

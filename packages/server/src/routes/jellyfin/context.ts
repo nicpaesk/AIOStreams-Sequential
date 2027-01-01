@@ -43,6 +43,7 @@ import {
 import { loadConfig, type LoadedConfig } from '../../utils/loaded-config.js';
 import { buildVariantRequestContext } from '../../utils/variant-context.js';
 import { attemptLimiter } from '../../middlewares/ratelimit.js';
+import { sequentialEnabled } from './groups.js';
 
 const logger = createLogger('jellyfin');
 
@@ -513,7 +514,14 @@ async function buildContext(
     metas: new Map(),
     views: getViews,
     leafEvidence: getLeafEvidence,
-    scope: () => (scope ??= memoScope(finalUserData, loaded.version)),
+    // One profile advancing a search must not replace another profile's list.
+    scope: () =>
+      (scope ??= memoScope(
+        finalUserData,
+        sequentialEnabled(finalUserData)
+          ? `${loaded.version}|${userId}`
+          : loaded.version
+      )),
   };
 }
 

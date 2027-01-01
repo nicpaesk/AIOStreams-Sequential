@@ -360,7 +360,11 @@ export class Wrapper {
     return manifestCache.getOrRevalidate(cacheKey, fetchNow, refresh, ttl);
   }
 
-  async getStreams(type: string, id: string): Promise<ParsedStream[]> {
+  async getStreams(
+    type: string,
+    id: string,
+    refresh = false
+  ): Promise<ParsedStream[]> {
     const validator = (data: any): Stream[] => {
       return this.validateArray(data.streams, StreamSchema, 'streams');
     };
@@ -391,7 +395,9 @@ export class Wrapper {
         id,
         headers: this.addon.headers,
         options: this.addon.preset.options,
-      })
+      }),
+      undefined,
+      refresh
     );
     const start = Date.now();
     const parser = new (this.preset.getParser())(this.addon);
@@ -693,9 +699,9 @@ export class Wrapper {
 
     let cached = null;
 
-    if (cacher) {
+    if (cacher && !bypassCache) {
       cached = await cacher.get(cacheKey);
-      if (cached && !bypassCache) {
+      if (cached) {
         logger.debug(
           { addon: this.getAddonName(this.addon), resource: resourceName },
           'returning cached resource'
@@ -725,7 +731,12 @@ export class Wrapper {
         timeout,
         ttl: maxRequestDuration + 1000,
         type: requestLockType(),
-        retainResult: resourceName === 'catalog' ? () => doCache : undefined,
+        retainResult:
+          resourceName === 'stream'
+            ? () => false
+            : resourceName === 'catalog'
+              ? () => doCache
+              : undefined,
       })
       .then(({ result }) => result);
 
@@ -779,7 +790,8 @@ export class Wrapper {
     cacher: Cache<string, T> | undefined,
     cacheTtl: number,
     cacheKey?: string,
-    preview?: (data: T) => Promise<void>
+    preview?: (data: T) => Promise<void>,
+    bypassCache = false
   ) {
     const { type, id, extras } = params;
     const url = this.buildResourceUrl(resource, type, id, extras);
@@ -845,6 +857,7 @@ export class Wrapper {
         resourceName: resource,
         cacher,
         cacheKey: effectiveCacheKey,
+        bypassCache,
         cacheTtl,
         shouldCache: (data: T) =>
           cacheable &&

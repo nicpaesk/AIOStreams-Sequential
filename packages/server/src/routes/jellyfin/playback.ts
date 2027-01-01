@@ -13,11 +13,11 @@ import {
   playableSources,
   resolveByItem,
   segmentsFor,
+  StaleGroupError,
   resolveByMediaSource,
   resolveByPlaySession,
   resolveByClient,
   writeClientSession,
-  writePlaybackMemo,
   type ContentDescriptor,
   type DeviceProfile,
   type MediaSourceRecord,
@@ -46,6 +46,7 @@ import {
   enrichSourceSubtitles,
   maxVersionsFor,
   resolvePlayback,
+  savePlaybackUpdate,
   type VideoFile,
 } from './resolve.js';
 
@@ -136,7 +137,7 @@ async function locate(
     const norm = rawMsid.replace(/-/g, '').toLowerCase();
     if (norm !== itemId && norm !== playedId) requestedMsid = norm;
   }
-  // No profile check: profiles on the same variants share a memo and its session.
+  // Sequential search scopes also include the active profile.
   const scope =
     opts.bySession && session?.scope && session.uuid === ctx.uuid
       ? session.scope
@@ -170,7 +171,11 @@ async function ensureMemo(
     if (!resolvable) return null;
     if (memo && Date.now() - memo.createdAt < EMPTY_MEMO_REUSE_MS) return memo;
   }
-  return resolvePlayback(loc.ctx, descriptor, { force: true, all: opts.all });
+  return resolvePlayback(loc.ctx, descriptor, {
+    force: true,
+    all: opts.all,
+    refresh: opts.force,
+  });
 }
 
 /**
@@ -186,7 +191,11 @@ async function versionsFor(
   all: boolean;
 }> {
   const all = bodyOf(req).AllVersions === true;
-  let memo = await ensureMemo(loc, { ...listingOptions(req, loc), all });
+  const step = bodyOf(req).NextGroup;
+  let memo =
+    typeof step === 'string'
+      ? await resolvePlayback(loc.ctx, loc.descriptor, { nextGroup: step, all })
+      : await ensureMemo(loc, { ...listingOptions(req, loc), all });
   if (!memo || !all) return { memo, sources: memo?.sources ?? [], all };
   // A version the memo has plays without a new search.
   const named = loc.requestedMsid;
@@ -194,7 +203,10 @@ async function versionsFor(
     return { memo, sources: memo.sources, all };
   let every = await allSourcesOf(memo);
   if (!every) {
-    memo = (await ensureMemo({ ...loc, memo }, { force: true, all })) ?? memo;
+    if (step) throw new StaleGroupError();
+    memo =
+      (await resolvePlayback(loc.ctx, loc.descriptor, { force: true, all })) ??
+      memo;
     every = await allSourcesOf(memo);
   }
   return { memo, sources: every ?? memo.sources, all };
@@ -278,6 +290,24 @@ function hasSegments(ctx: JellyfinRequestContext, memo: PlaybackMemo): boolean {
 }
 
 async function playbackInfo(req: Request, res: Response) {
+  const body = bodyOf(req);
+  const step = body.NextGroup;
+  if (
+    step !== undefined &&
+    (!req.jf ||
+      req.method !== 'POST' ||
+      typeof step !== 'string' ||
+      !/^[a-f0-9]{32}$/.test(step) ||
+      body.AllVersions !== true ||
+      body.Refresh === true ||
+      body.MediaSourceId ||
+      qs(req, 'MediaSourceId'))
+  ) {
+    res
+      .status(req.jf ? 400 : 401)
+      .json({ Message: 'Invalid group search request' });
+    return;
+  }
   const loc = await locate(req, param(req, 'itemId'));
   if (!loc) {
     res
@@ -287,7 +317,39 @@ async function playbackInfo(req: Request, res: Response) {
   }
   const profile = bodyOf(req).DeviceProfile as DeviceProfile | undefined;
   const support = playSupportOf(req);
-  const { memo, sources: versions, all } = await versionsFor(req, loc);
+  const listing =
+    !!req.jf &&
+    !loc.requestedMsid &&
+    !isPlaying(req, loc) &&
+    (loc.descriptor.k === 'movie' || loc.descriptor.k === 'episode');
+  if (step && !listing) {
+    res.status(400).json({ Message: 'A version listing is required' });
+    return;
+  }
+  let result: Awaited<ReturnType<typeof versionsFor>>;
+  try {
+    result = await versionsFor(req, loc);
+  } catch (error) {
+    if (!(error instanceof StaleGroupError)) throw error;
+    res
+      .status(409)
+      .json({
+        Message:
+          'This search has changed or expired. Search again to start over.',
+      });
+    return;
+  }
+  const { memo, sources: versions, all } = result;
+  const groups = listing && all ? memo?.groups : undefined;
+  const extension = groups
+    ? {
+        AIOStreamsGroups:
+          groups.expiresAt && groups.expiresAt <= Date.now()
+            ? { ...groups, token: undefined }
+            : groups,
+      }
+    : {};
+  if (groups) res.setHeader('Cache-Control', 'no-store');
   const offered = memo
     ? offeredSources(
         versions,
@@ -297,6 +359,7 @@ async function playbackInfo(req: Request, res: Response) {
     : [];
   if (!memo || !offered.length) {
     res.json({
+      ...extension,
       MediaSources: placeholderSources(req, loc.ctx, loc.itemId, true),
       PlaySessionId: memo?.psid ?? '',
       ErrorCode: 'NoCompatibleStream',
@@ -312,11 +375,7 @@ async function playbackInfo(req: Request, res: Response) {
     : undefined;
   if (named && !memo.sources.includes(named)) {
     memo.sources.push(named);
-    await writePlaybackMemo(
-      memo,
-      loc.ctx.scope(),
-      loc.ctx.profile.id || undefined
-    );
+    await savePlaybackUpdate(loc.ctx, memo);
   }
   if (req.jf)
     await writeClientSession(
@@ -340,7 +399,7 @@ async function playbackInfo(req: Request, res: Response) {
     hasSegments: hasSegments(loc.ctx, memo),
     fields: fieldsOf(req),
   });
-  res.json({ MediaSources: sources, PlaySessionId: memo.psid });
+  res.json({ MediaSources: sources, PlaySessionId: memo.psid, ...extension });
 }
 
 router.get('/Items/:itemId/PlaybackInfo', jfOptional(playbackInfo));
