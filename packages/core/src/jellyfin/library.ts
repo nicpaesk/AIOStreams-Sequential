@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import {
+  aiCatalog,
+  directTitleId,
+  interleave,
+  orderedSearch,
+} from './search-order.js';
+import type { CatalogPreview } from '../main/catalog-stream.js';
 import pLimit, { type LimitFunction } from 'p-limit';
 import { config as appConfig } from '../config/index.js';
 import type { Meta, MetaPreview, UserData } from '../db/schemas.js';
@@ -77,6 +84,8 @@ export interface CatalogPageOptions {
   exactTotal?: boolean;
   /** Take whatever the first page holds instead of walking towards `limit`. */
   singlePage?: boolean;
+  /** A provisional first search page, excluded from cursor and cache state. */
+  onPreview?: CatalogPreview;
   /** Narrows one raw page to the entries the caller will return. */
   select?: (page: MetaPreview[]) => MetaPreview[] | Promise<MetaPreview[]>;
   /** Scope for resuming the walk instead of restarting it. */
@@ -330,7 +339,7 @@ async function walkCatalogPage(
     });
     const res = await limitedCatalog(
       engine.getUserData().uuid ?? '',
-      () => engine.getCatalog(catalog.type, catalog.id, extras),
+      () => engine.getCatalog(catalog.type, catalog.id, extras, opts.onPreview),
       opts.background
     );
     if (res.errors?.length) {
@@ -344,6 +353,8 @@ async function walkCatalogPage(
         'catalog page returned errors'
       );
     }
+    if (opts.onPreview && !res.success && res.errors?.length)
+      throw new Error('Incomplete catalog search');
     return res.data ?? [];
   };
 
@@ -1049,18 +1060,30 @@ async function catalogKinds(
   return knownCatalogKinds(userData, catalog);
 }
 
+interface SearchProgress {
+  signal: AbortSignal;
+  update: (items: MetaPreview[]) => void;
+}
+
 export async function searchCatalogs(
   engine: AIOStreams,
   term: string,
   limit: number,
   kinds?: ContentKind[],
   userData?: UserData,
-  itemTypes?: ReadonlySet<string> | null
+  itemTypes?: ReadonlySet<string> | null,
+  progress?: SearchProgress | 'hints'
 ): Promise<MetaPreview[]> {
   const wanted = kinds ? new Set(kinds) : null;
   if (wanted && !wanted.size) return [];
   const searchable = ((engine.getCatalogs() ?? []) as Catalog[]).filter(
-    (c) => isSearchable(c) && c.type !== 'person'
+    (c) =>
+      isSearchable(c) &&
+      c.type !== 'person' &&
+      !(
+        aiCatalog(c) &&
+        (progress === 'hints' || (progress && directTitleId(term)))
+      )
   );
   const evidence = userData ? await cachedEvidences(userData, searchable) : [];
   const leafEvidence: LeafEvidence = {
@@ -1092,7 +1115,8 @@ export async function searchCatalogs(
       if (wanted && !wanted.has(kind)) return false;
       return !itemTypes || itemTypes.has(typeOf(item, kind));
     },
-    itemTypes?.has('boxset') && itemTypes.size > 1 ? typeOf : undefined
+    itemTypes?.has('boxset') && itemTypes.size > 1 ? typeOf : undefined,
+    progress === 'hints' ? undefined : progress
   );
 }
 
@@ -1111,25 +1135,14 @@ export function searchPersonCatalogs(
   );
 }
 
-function* interleave(lists: MetaPreview[][]) {
-  for (let rank = 0; ; rank++) {
-    let drained = true;
-    for (const list of lists) {
-      if (rank >= list.length) continue;
-      drained = false;
-      yield list[rank];
-    }
-    if (drained) return;
-  }
-}
-
 async function searchEach(
   engine: AIOStreams,
   catalogs: Catalog[],
   term: string,
   limit: number,
   keep: (item: MetaPreview) => boolean = () => true,
-  rowOf?: (item: MetaPreview) => string
+  rowOf?: (item: MetaPreview) => string,
+  progress?: SearchProgress
 ): Promise<MetaPreview[]> {
   if (!catalogs.length) return [];
   /*
@@ -1138,36 +1151,75 @@ async function searchEach(
    * breadth instead.
    */
   const pool = pLimit(SEARCH_CONCURRENCY);
-  const results = await Promise.allSettled(
-    catalogs.map((c) =>
-      pool(() =>
-        getCatalogPage(engine, c, {
-          startIndex: 0,
-          // A scarce type may first appear after the combined result limit.
-          limit: rowOf ? Infinity : limit,
-          search: term,
-          select: (items) => items.filter(keep),
-          singlePage: true,
-        })
-      )
+  const pages = catalogs.map((): MetaPreview[] => []);
+  const ai = catalogs.map((c) => !!progress && aiCatalog(c));
+  const snapshot = (complete: boolean) =>
+    collectSearch(
+      orderedSearch(
+        term,
+        pages.filter((_, i) => !ai[i]),
+        pages.filter((_, i) => ai[i]),
+        !!rowOf,
+        complete
+      ),
+      limit,
+      rowOf
+    );
+  let remaining = catalogs.length;
+  const publish = () => {
+    if (!progress || progress.signal.aborted || !remaining) return;
+    const items = snapshot(false);
+    if (items.length) progress.update(items);
+  };
+  await Promise.allSettled(
+    catalogs.map((c, i) =>
+      pool(async () => {
+        if (progress?.signal.aborted) return;
+        let finished = false;
+        try {
+          const page = await getCatalogPage(engine, c, {
+            startIndex: 0,
+            // A scarce type may first appear after the combined result limit.
+            limit: rowOf ? Infinity : limit,
+            search: term,
+            select: (items) => items.filter(keep),
+            singlePage: true,
+            signal: progress?.signal,
+            onPreview:
+              progress && c.progressiveSearch === true
+                ? async (items) => {
+                    if (finished || progress.signal.aborted) return;
+                    const cap = appConfig.jellyfin.maxCatalogItems || Infinity;
+                    pages[i] = items
+                      .filter(keep)
+                      .slice(0, Math.min(cap, rowOf ? Infinity : limit));
+                    publish();
+                  }
+                : undefined,
+          });
+          // If the connection dropped, keep the already validated partial page
+          // in this search only. The wrapper never caches an incomplete stream.
+          pages[i] = page.items;
+        } finally {
+          finished = true;
+          remaining--;
+          if (pages[i].length) publish();
+        }
+      })
     )
   );
-  const lists = results.map((r) =>
-    r.status === 'fulfilled' ? r.value.items : []
-  );
-  // Rank titles within each catalog independently of its collection cards.
-  // Otherwise a prepended card makes another addon's first movie win both
-  // the top spot and the metadata for any duplicate title.
-  const ranked = rowOf
-    ? [
-        ...lists.map((list) => list.filter((m) => !m.collection)),
-        ...lists.map((list) => list.filter((m) => m.collection)),
-      ]
-    : lists;
+  return snapshot(true);
+}
+
+function collectSearch(
+  ranked: Iterable<MetaPreview>,
+  limit: number,
+  rowOf?: (item: MetaPreview) => string
+): MetaPreview[] {
   const seen = new Set<string>();
   const out: MetaPreview[] = [];
   const rows = new Map<string, MetaPreview[]>();
-  for (const item of interleave(ranked)) {
+  for (const item of ranked) {
     const key = `${item.type}|${item.id}`;
     if (seen.has(key)) continue;
     seen.add(key);

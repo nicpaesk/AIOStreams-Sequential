@@ -26,6 +26,7 @@ import {
   type ResolvedPlaybackSink,
 } from '../watch-state/handoff/index.js';
 import { getCatalog as _getCatalog } from './catalog.js';
+import type { CatalogPreview } from './catalog-stream.js';
 import {
   getStreams as _getStreams,
   getMeta as _getMeta,
@@ -96,8 +97,13 @@ export class AIOStreams {
     return _getStreams(this.ctx, id, type, preCaching);
   }
 
-  public async getCatalog(type: string, id: string, extras?: string) {
-    return _getCatalog(this.ctx, type, id, extras);
+  public async getCatalog(
+    type: string,
+    id: string,
+    extras?: string,
+    preview?: CatalogPreview
+  ) {
+    return _getCatalog(this.ctx, type, id, extras, preview);
   }
 
   public async getMeta(type: string, id: string) {

@@ -54,6 +54,7 @@ import {
   type AnalyticsErrorStage,
 } from '../analytics/index.js';
 import { z } from 'zod';
+import { readCatalogStream, type CatalogPreview } from './catalog-stream.js';
 
 const logger = createLogger('wrappers');
 
@@ -433,7 +434,8 @@ export class Wrapper {
   async getCatalog(
     type: string,
     id: string,
-    extras?: string
+    extras?: string,
+    preview?: CatalogPreview
   ): Promise<MetaPreview[]> {
     const validator = (data: any): MetaPreview[] => {
       // A guide catalog asked for a date answers with whole metas, programmes included.
@@ -463,7 +465,8 @@ export class Wrapper {
         options: this.addon.preset.options,
         headers: this.addon.headers,
         extras,
-      })
+      }),
+      preview
     );
   }
 
@@ -775,7 +778,8 @@ export class Wrapper {
     validator: (data: unknown) => T,
     cacher: Cache<string, T> | undefined,
     cacheTtl: number,
-    cacheKey?: string
+    cacheKey?: string,
+    preview?: (data: T) => Promise<void>
   ) {
     const { type, id, extras } = params;
     const url = this.buildResourceUrl(resource, type, id, extras);
@@ -800,6 +804,12 @@ export class Wrapper {
           appConfig.userLimits.timeouts.maxTimeout)
         : this.addon.timeout;
       const res = await this.makeRequest(url, {
+        ...(preview && {
+          headers: {
+            ...this.addon.headers,
+            Accept: 'application/x-ndjson, application/json',
+          },
+        }),
         timeout,
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
       });
@@ -815,6 +825,13 @@ export class Wrapper {
           .get('cache-control')
           ?.split(',')
           .some((directive) => directive.trim().toLowerCase() === 'no-store');
+      }
+      if (
+        preview &&
+        res.headers.get('content-type')?.split(';')[0].trim() ===
+          'application/x-ndjson'
+      ) {
+        return readCatalogStream(res, validator, preview);
       }
       const data: unknown = await res.json();
       return validator(data);

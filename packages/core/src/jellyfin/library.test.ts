@@ -1,4 +1,4 @@
-import { deepStrictEqual, strictEqual } from 'node:assert';
+import { deepStrictEqual, rejects, strictEqual } from 'node:assert';
 import { before, mock, test } from 'node:test';
 import '../index.js';
 import { settingsStore } from '../config/index.js';
@@ -401,4 +401,260 @@ test('no-store catalogs retry immediately and a complete response is cached', as
   deepStrictEqual(await cached(), [movie, card]);
   deepStrictEqual(await read(), [movie, card]);
   strictEqual(calls, 2);
+});
+
+const ai: Catalog = { ...search, id: 'list.other', searchRole: 'ai' };
+const suggestion = { id: 'new', name: 'Another Movie', type: 'movie' };
+const types = new Set(['movie', 'series', 'boxset']);
+const progress = (update = (_items: MetaPreview[]) => {}) => ({
+  signal: new AbortController().signal,
+  update,
+});
+
+test('one progressive search exposes the first addon, then boosts descriptive AI without replacing verified data', async () => {
+  const calls: string[] = [];
+  const early = Promise.withResolvers<MetaPreview[]>();
+  const delayed = Promise.withResolvers<void>();
+  const engine = catalogs(() => []);
+  engine.getCatalogs = () => [search, ai];
+  engine.getCatalog = async (_type, id) => {
+    calls.push(id);
+    if (id === ai.id) await delayed.promise;
+    return {
+      success: true,
+      data:
+        id === ai.id
+          ? [suggestion, { ...movie, name: 'Generated' }]
+          : [movie, card],
+      errors: [],
+    };
+  };
+  const result = searchCatalogs(
+    engine,
+    'movies like Alien',
+    48,
+    undefined,
+    undefined,
+    types,
+    progress(early.resolve)
+  );
+  deepStrictEqual(await early.promise, [movie, card]);
+  delayed.resolve();
+  deepStrictEqual(await result, [suggestion, card, movie]);
+  deepStrictEqual(calls, [search.id, ai.id]);
+});
+
+test('a fast AI answer never takes over ordinary title queries, even if its catalog comes first', async () => {
+  const engine = catalogs((id) =>
+    id === ai.id ? [suggestion] : [movie, series]
+  );
+  engine.getCatalogs = () => [ai, search];
+  for (const term of [
+    'Film',
+    'Film 2024',
+    'Gremlins movies',
+    'Alien',
+    'A Long Movie Title With Many Words',
+  ]) {
+    const partials: MetaPreview[][] = [];
+    const result = await searchCatalogs(
+      engine,
+      term,
+      48,
+      undefined,
+      undefined,
+      types,
+      progress((items) => partials.push(items))
+    );
+    strictEqual(result[0], movie);
+    strictEqual(result.at(-1), suggestion);
+    strictEqual(
+      partials.some((items) => items.includes(suggestion)),
+      false
+    );
+  }
+});
+
+test('direct movie IDs and autocomplete avoid AI inference', async () => {
+  const calls: string[] = [];
+  const engine = catalogs((id) => {
+    calls.push(id);
+    return [movie];
+  });
+  engine.getCatalogs = () => [ai, search];
+  for (const term of [
+    'tt0123456',
+    'tmdb:123',
+    'TMDB:movie:123',
+    'imdb:tt0123456',
+  ])
+    await searchCatalogs(
+      engine,
+      term,
+      48,
+      undefined,
+      undefined,
+      types,
+      progress()
+    );
+  await searchCatalogs(
+    engine,
+    'inter',
+    5,
+    undefined,
+    undefined,
+    types,
+    'hints'
+  );
+  deepStrictEqual(calls, Array(5).fill(search.id));
+});
+
+test('an exact film named like a description and a provider failure keep ordinary movie ranks', async () => {
+  const exact = { ...movie, name: 'Films About Ghosts' };
+  const warning = { ...suggestion, id: 'aiom.error.test' };
+  for (const [term, extra] of [
+    ['Films about ghosts', suggestion],
+    ['movies like Alien', warning],
+  ] as const) {
+    const engine = catalogs((id) => (id === ai.id ? [extra] : [exact]));
+    engine.getCatalogs = () => [ai, search];
+    const result = await searchCatalogs(
+      engine,
+      term,
+      48,
+      undefined,
+      undefined,
+      types,
+      progress()
+    );
+    deepStrictEqual(result, [exact, extra]);
+  }
+});
+
+test('only enabled catalogs stream, incomplete reads are kept in the current request and aborted queries stop publishing', async () => {
+  const engine = catalogs(() => []);
+  engine.getCatalogs = () => [{ ...search, progressiveSearch: true }];
+  const shown: MetaPreview[][] = [];
+  const controller = new AbortController();
+  engine.getCatalog = async (_type, _id, _extra, preview) => {
+    await preview!([movie, series, card]);
+    controller.abort();
+    await preview!([suggestion]);
+    throw new Error('incomplete');
+  };
+  const items = await searchCatalogs(
+    engine,
+    'test',
+    48,
+    undefined,
+    undefined,
+    new Set(['movie', 'boxset']),
+    {
+      signal: controller.signal,
+      update: (items) => shown.push(items),
+    }
+  );
+  deepStrictEqual(shown, [[movie, card]]);
+  deepStrictEqual(items, [movie, card]);
+});
+
+test('opt-in addon stream decodes split UTF-8 once and caches the final page alone', async (t) => {
+  const wrapper = new Wrapper({
+    name: 'Search',
+    manifestUrl: 'https://example.invalid/manifest.json',
+    timeout: 5000,
+    preset: { type: 'custom', options: {} },
+    headers: { 'X-Addon': 'preserved' },
+  } as Addon);
+  const title = { ...movie, name: 'Noël' };
+  let calls = 0;
+  t.mock.method(
+    wrapper,
+    'makeRequest',
+    async (_url: string, options: { headers: Record<string, string> }) => {
+      calls++;
+      strictEqual(options.headers['X-Addon'], 'preserved');
+      strictEqual(
+        options.headers.Accept,
+        'application/x-ndjson, application/json'
+      );
+      const bytes = Buffer.from(
+        JSON.stringify({ metas: [title], done: false }) +
+          '\n' +
+          JSON.stringify({ metas: [title, card], done: true }) +
+          '\n'
+      );
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            for (const b of bytes) c.enqueue(Uint8Array.of(b));
+            c.close();
+          },
+        }),
+        { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' } }
+      );
+    }
+  );
+  const snapshots: MetaPreview[][] = [];
+  const data = await wrapper.getCatalog(
+    'movie',
+    'progressive',
+    'search=film',
+    async (items) => {
+      snapshots.push(items);
+    }
+  );
+  deepStrictEqual(data, [title, card]);
+  deepStrictEqual(snapshots, [[title]]);
+  deepStrictEqual(
+    await wrapper.getCatalog('movie', 'progressive', 'search=film'),
+    [title, card]
+  );
+  strictEqual(calls, 1);
+});
+
+test('interrupted or invalid catalog streams never produce a cacheable final page', async () => {
+  const { readCatalogStream } = await import('../main/catalog-stream.js');
+  const first = JSON.stringify({ metas: [movie], done: false }) + '\n';
+  const last = JSON.stringify({ metas: [movie, card], done: true }) + '\n';
+  for (const body of [
+    first,
+    first + first + last,
+    last + first,
+    first + '{}\n',
+    last.slice(0, -2),
+  ]) {
+    await rejects(
+      readCatalogStream(
+        new Response(body),
+        (data) => data,
+        async () => {}
+      )
+    );
+  }
+});
+
+test('description detection stays conservative across languages and short title queries', async () => {
+  const { descriptiveSearch } = await import('./search-order.js');
+  for (const query of [
+    'films comme Amélie',
+    'películas sobre viajes en el tiempo',
+    'movies where people get stuck in a time loop',
+    'something funny to watch with my family tonight',
+    'Filme wie Alien',
+    'фильмы про любовь',
+  ])
+    strictEqual(descriptiveSearch(query), true, query);
+  for (const query of [
+    'Knowing',
+    'About Time',
+    'Find Me Guilty',
+    'Something Like It',
+    'Gremlins movies',
+    'Christmas movies',
+    'Movie 43',
+    'Comédie',
+    'Frances',
+  ])
+    strictEqual(descriptiveSearch(query), false, query);
 });
