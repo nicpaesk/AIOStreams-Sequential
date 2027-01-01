@@ -236,11 +236,30 @@ appear as soon as they finish. Refresh the installed manifest after an addon upg
 AI recommendations share the existing movie and series results. The server
 recognizes `searchRole: "ai"` on a catalog, the AI Search preset and the older
 `gemini.search` catalog ID. Enabling progressive delivery does not enable AI.
-Direct IMDb and TMDB IDs skip AI. For a title query the original results lead,
-then suggestions fill remaining space. Explicit descriptions such as “films about
-time travel” give AI up to two slots per ordinary result, unless an ordinary title
-matches the whole query. This is a conservative language heuristic. Repeated
-entries with the same type and ID share a single slot.
+Direct IMDb and TMDB IDs skip AI. The server recognizes request phrases in
+the query itself, regardless of the interface or metadata language. It streams
+ordinary results immediately and waits for title catalogs to finish before
+giving AI an earlier position. Repeated entries with the same type and ID
+share one slot, using the original catalog metadata.
+
+| Confidence in a request for recommendations | Example | Ordering |
+| --- | --- | --- |
+| Low (`ordinary`) | “Le Fabuleux Destin d’Amélie Poulain” | Keep the original ranking and append suggestions. |
+| Medium (`ambiguous`) | “films de science-fiction” | Keep the first two titles in each row, then insert one new suggestion. Append the rest. |
+| High (`descriptive`) | “Je cherche un film comme Amélie” | Give AI up to two positions for each conventional result. |
+
+The default is ordinary. Quoted titles, years and exact or near matches to
+returned names, original titles or aliases take precedence over a request
+pattern. A spelling difference can prevent promotion. The classifier never
+changes the query or merges titles by name.
+
+Local patterns cover the languages in the AI Search preset. AI catalogs may
+also supply an optional `searchIntent` on their results, using the three labels
+above. For example, AIOMetadata checks a verbatim request phrase in the
+existing recommendation response. A hint can help with phrasing outside the
+local patterns when the query carries independent request evidence. Short
+unrecognized phrases and conflicting hints keep title ordering. Coverage varies
+by language and phrasing. No translation or extra model request is required.
 
 Once the viewer starts browsing, the app keeps the displayed rows and cards in
 place. New results can fill open slots at the end. Changing the term or profile

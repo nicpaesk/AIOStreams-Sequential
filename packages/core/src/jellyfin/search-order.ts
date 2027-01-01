@@ -1,5 +1,8 @@
+import { classifySearchIntent } from './search-intent.js';
 import type { Catalog } from './dto.js';
 import type { MetaPreview } from '../db/schemas.js';
+
+export { directTitleId } from './search-intent.js';
 
 export function aiCatalog(catalog: Catalog): boolean {
   // The explicit role also survives user renaming. Older AIOMetadata manifests
@@ -11,35 +14,8 @@ export function aiCatalog(catalog: Catalog): boolean {
   );
 }
 
-export function directTitleId(term: string): boolean {
-  return /^(?:(?:imdb[:\s]*)?tt\d+|tmdb[:\s]+(?:movie[:\s]+|tv[:\s]+)?\d+)$/i.test(
-    term.trim()
-  );
-}
-
-function normalized(text: string) {
-  return text
-    .normalize('NFKD')
-    .toLowerCase()
-    .replace(/\p{M}/gu, '')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
-}
-
-// Require a request for recommendations, a comparison or a plot description.
-// Length, a typo, a bare topic or the word "movie" alone are weak evidence.
-const description = [
-  /^(?:show me |find me |i want |i m looking for )?(?:a |an |some )?(?:movies?|films?|shows?|series|tv shows?) (?:like|similar to|about|where|in which|that|featuring|with|set in|based on) .+/u,
-  /^(?:recommend|suggest|find|give me|looking for|i m looking for|i want to watch) (?:.+ )?(?:films?|movies?|shows?|series|something)(?: .+)?$/u,
-  /^(?:something|what) (?:.+ )?to watch .+/u,
-  /^(?:films?|series?) (?:comme|similaires? a|sur|ou|dans (?:lequel|laquelle)|qui parlent de) .+/u,
-  /^(?:peliculas?|series?|filmes?|film|filme) (?:como|similares? a|parecidas? a|sobre|donde|em que|come|simili a|in cui|wie|ahnlich wie|uber) .+/u,
-  /^(?:фильмы|сериалы) (?:как|про|о|где|похожие на) .+/u,
-];
-
 export function descriptiveSearch(term: string) {
-  const text = normalized(term);
-  return description.some((pattern) => pattern.test(text));
+  return classifySearchIntent(term) === 'descriptive';
 }
 
 export function* interleave(lists: MetaPreview[][]) {
@@ -62,7 +38,8 @@ export function* orderedSearch(
   ordinary: MetaPreview[][],
   ai: MetaPreview[][],
   separateCollections: boolean,
-  complete: boolean
+  complete: boolean,
+  titlesReady = complete
 ) {
   const split = (lists: MetaPreview[][]) =>
     separateCollections
@@ -72,22 +49,15 @@ export function* orderedSearch(
         ]
       : lists;
   const regular = interleave(split(ordinary));
-  if (!ai.length) {
+  // The first AI reply may precede a literal title from any ordinary addon.
+  // Stream ordinary pages immediately while we wait for that evidence.
+  if (!ai.length || !titlesReady) {
     yield* regular;
     return;
   }
-  const query = normalized(term);
-  const descriptive =
-    descriptiveSearch(term) &&
-    !ordinary.some((list) =>
-      list.some(
-        (item) =>
-          !item.collection && item.name && normalized(item.name) === query
-      )
-    );
-  if (!descriptive) {
+  const intent = classifySearchIntent(term, ordinary, ai);
+  if (intent === 'ordinary') {
     yield* regular;
-    // A fast AI response cannot preempt a slower exact movie search.
     if (complete) yield* interleave(split(ai));
     return;
   }
@@ -97,23 +67,52 @@ export function* orderedSearch(
     if (!item.collection && !titles.has(key(item))) titles.set(key(item), item);
   }
   const notices: MetaPreview[] = [];
-  let count = 0;
+  const suggestions: MetaPreview[] = [];
+  const seen = new Set<string>();
   for (const item of interleave(split(ai))) {
-    // Don't promote an addon's error card over real titles.
+    if (seen.has(key(item))) continue;
+    seen.add(key(item));
     if (
+      item.collection ||
       item.id.startsWith('aiom.error.') ||
       item.id.startsWith('aiostreamserror')
     ) {
       notices.push(item);
-      continue;
-    }
-    yield titles.get(key(item)) ?? item;
-    // Keep conventional discoveries visible even for a long AI catalog.
-    if (++count % 2 === 0) {
-      const next = regular.next();
-      if (!next.done) yield next.value;
+    } else if (intent === 'descriptive' || !titles.has(key(item))) {
+      suggestions.push(titles.get(key(item)) ?? item);
     }
   }
-  yield* regular;
+  if (intent === 'ambiguous') {
+    // At most one new suggestion after the first two distinct conventional
+    // titles per row. A collection, series or duplicate never takes a movie slot.
+    const counts = new Map<string, number>();
+    const inserted = new Set<MetaPreview>();
+    seen.clear();
+    for (const item of regular) {
+      yield item;
+      if (item.collection || seen.has(key(item))) continue;
+      seen.add(key(item));
+      const count = (counts.get(item.type) ?? 0) + 1;
+      counts.set(item.type, count);
+      if (count === 2) {
+        const extra = suggestions.find((s) => s.type === item.type);
+        if (extra) {
+          inserted.add(extra);
+          yield extra;
+        }
+      }
+    }
+    for (const item of suggestions) if (!inserted.has(item)) yield item;
+  } else {
+    for (const [index, item] of suggestions.entries()) {
+      yield item;
+      // Keep conventional discoveries visible even for a long AI catalog.
+      if (index % 2 === 1) {
+        const next = regular.next();
+        if (!next.done) yield next.value;
+      }
+    }
+    yield* regular;
+  }
   if (complete) yield* notices;
 }

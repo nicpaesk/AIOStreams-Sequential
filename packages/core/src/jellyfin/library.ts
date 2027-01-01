@@ -1153,6 +1153,7 @@ async function searchEach(
   const pool = pLimit(SEARCH_CONCURRENCY);
   const pages = catalogs.map((): MetaPreview[] => []);
   const ai = catalogs.map((c) => !!progress && aiCatalog(c));
+  let titlesPending = ai.filter((isAI) => !isAI).length;
   const snapshot = (complete: boolean) =>
     collectSearch(
       orderedSearch(
@@ -1160,7 +1161,8 @@ async function searchEach(
         pages.filter((_, i) => !ai[i]),
         pages.filter((_, i) => ai[i]),
         !!rowOf,
-        complete
+        complete,
+        titlesPending === 0
       ),
       limit,
       rowOf
@@ -1203,7 +1205,8 @@ async function searchEach(
         } finally {
           finished = true;
           remaining--;
-          if (pages[i].length) publish();
+          if (!ai[i]) titlesPending--;
+          if (pages[i].length || titlesPending === 0) publish();
         }
       })
     )
