@@ -211,6 +211,41 @@ A title no addon in the configuration has details for still opens, named by its 
 `Overview` saying so, and carries `"aiostreams": { "noMeta": true }`. The app shows a page asking for
 a metadata addon in place of the title's own, with Play kept for a movie.
 
+## Progressive search
+
+For a mixed first page, the web app sends one authenticated request.
+
+```http
+GET /Items?SearchTerm=Alien&IncludeItemTypes=Movie,Series,BoxSet&Recursive=true&Limit=144
+Accept: application/x-ndjson, application/json
+```
+
+Check the response content type. Ordinary JSON is a complete page. An
+`application/x-ndjson` response contains one or more newline-delimited Jellyfin pages.
+Each page replaces the previous snapshot and adds a boolean `Done` field. Only a
+final page with `Done: true` and a clean end of the stream completes the search.
+Disable proxy buffering for this content type. Ordinary JSON clients, stock
+Jellyfin and requests with a nonzero start index keep their existing behavior.
+
+The server reads each searchable catalog once. Addons advertising
+`progressiveSearch: true` on a catalog can answer the same Accept header with one
+provisional `{"metas":[],"done":false}` line and a final `{"metas":[],"done":true}`
+line. Each line contains a complete catalog page. Normal JSON catalogs can also
+appear as soon as they finish. Refresh the installed manifest after an addon upgrade.
+
+AI recommendations share the existing movie and series results. The server
+recognizes `searchRole: "ai"` on a catalog, the AI Search preset and the older
+`gemini.search` catalog ID. Enabling progressive delivery does not enable AI.
+Direct IMDb and TMDB IDs skip AI. For a title query the original results lead,
+then suggestions fill remaining space. Explicit descriptions such as “films about
+time travel” give AI up to two slots per ordinary result, unless an ordinary title
+matches the whole query. This is a conservative language heuristic. Repeated
+entries with the same type and ID share a single slot.
+
+Once the viewer starts browsing, the app keeps the displayed rows and cards in
+place. New results can fill open slots at the end. Changing the term or profile
+starts a fresh ordering.
+
 ## Collections
 
 A `BoxSet` whose members come from two or more places carries them as parts, with the layout its

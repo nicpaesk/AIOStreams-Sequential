@@ -10,6 +10,11 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import type { JellyfinClient } from './client';
+import {
+  readSearch,
+  SEARCH_STREAM,
+  type SearchSnapshot,
+} from './search-stream';
 import { useSession } from './session';
 import { useFeature, useServerInfo } from './server-info';
 import { settings, useSetting } from '@/lib/settings';
@@ -370,20 +375,41 @@ export function useSearch(
   term: string,
   types = 'Movie,Series',
   enabled = true,
-  limit = SEARCH_LIMIT
+  limit = SEARCH_LIMIT,
+  progressive = false
 ) {
   const { client, user } = useSession();
   return useQuery({
     queryKey: [...useKey(), 'search', types, term, limit],
     meta: { cache: 'search' },
-    queryFn: () =>
-      client.get<BaseItemDtoQueryResult>('/Items', {
+    queryFn: ({ client: cache, signal, queryKey }) => {
+      const query = {
         userId: user.Id,
         SearchTerm: term,
         Recursive: true,
         IncludeItemTypes: types,
         Limit: limit,
-      }),
+      };
+      if (!progressive || typeof ReadableStream === 'undefined')
+        return client.get<BaseItemDtoQueryResult>('/Items', query, signal);
+
+      return client.request<SearchSnapshot>('GET', '/Items', {
+        query,
+        signal,
+        // eslint-disable-next-line lingui/no-unlocalized-strings -- HTTP content negotiation
+        accept: `${SEARCH_STREAM}, application/json`,
+        read: (response) =>
+          readSearch(response, (snapshot) => {
+            if (signal.aborted) return;
+            // A saved, complete page stays visible during a background refresh.
+            // Partials are immediately stale if this request is interrupted. Only
+            // the final page returned by queryFn reaches the offline persister.
+            const previous = cache.getQueryData<SearchSnapshot>(queryKey);
+            if (!previous || previous.Done === false)
+              cache.setQueryData(queryKey, snapshot, { updatedAt: 1 });
+          }),
+      });
+    },
     enabled: enabled && term.length >= 2,
     placeholderData: keepPreviousData,
   });
@@ -397,13 +423,17 @@ export function useSearchSuggestions(
   const { client, user } = useSession();
   return useQuery({
     queryKey: [...useKey(), 'search-suggestions', term, limit],
-    queryFn: () =>
-      client.get<SearchHintResult>('/Search/Hints', {
-        userId: user.Id,
-        SearchTerm: term,
-        IncludeItemTypes: 'Movie,Series',
-        Limit: limit,
-      }),
+    queryFn: ({ signal }) =>
+      client.get<SearchHintResult>(
+        '/Search/Hints',
+        {
+          userId: user.Id,
+          SearchTerm: term,
+          IncludeItemTypes: 'Movie,Series',
+          Limit: limit,
+        },
+        signal
+      ),
     enabled: enabled && term.length >= 2,
     staleTime: 5 * 60_000,
     placeholderData: keepPreviousData,

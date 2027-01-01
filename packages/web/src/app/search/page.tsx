@@ -40,10 +40,12 @@ import {
 import { settings, useSetting } from '@/lib/settings';
 import { linkProblem, parseLink, type PlayLink } from '@/lib/playback/links';
 import { useSearchHistory } from './search-history';
+import { appendResults, type SearchRow } from './search-order';
+import { ScrollRoot } from '@/hooks/use-in-view';
 import { cardImages, cardShape, animatedPosterOf } from '@/lib/artwork/urls';
 import { itemSubtitle, progressOf } from '@/lib/format';
 import { href, itemPath, navigate, to } from '@/lib/paths';
-import type { BaseItemDto } from '@/lib/jellyfin/types';
+import type { BaseItemDto, SearchHint } from '@/lib/jellyfin/types';
 import { PageBody } from '@/components/shell/page';
 import { MixedGrid } from '@/components/media/mixed-grid';
 import { CardPreviewHost } from '@/components/media/card-preview';
@@ -85,7 +87,10 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   }, [typed]);
   // A link plays rather than searches, and isn't kept as a recent search.
   const link = React.useMemo(() => parseLink(typed), [typed]);
-  const query = link || !typed ? '' : searched;
+  // Drop the old subscription as soon as editing resumes. Its late snapshots
+  // must never appear under the new text while the debounce timer runs.
+  const settling = typed !== searched;
+  const query = link || settling ? '' : searched;
   const [combine] = useSetting(settings.interface.combineSearch);
   // The same addon page can contain movies, series and collections. Ask
   // once and partition it here. Stock Jellyfin has independent type searches.
@@ -94,7 +99,8 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
     query,
     stock ? 'Movie,Series' : 'Movie,Series,BoxSet',
     !stock || combine,
-    stock ? SEARCH_LIMIT : 3 * SEARCH_LIMIT
+    stock ? SEARCH_LIMIT : 3 * SEARCH_LIMIT,
+    !stock
   );
   const movies = useSearch(query, 'Movie', stock && !combine);
   const shows = useSearch(query, 'Series', stock && !combine);
@@ -110,10 +116,11 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   const titles = results.filter((item) => item.Type !== 'BoxSet');
   const episodeItems = stock ? currentItems(episodes) : [];
   const suggesting = typed !== chosen && !link;
+  const hintTerm = useDebounce(typed, 200);
   const suggestions = useSearchSuggestions(
-    useDebounce(typed, 200),
+    hintTerm,
     SUGGESTIONS,
-    suggesting
+    suggesting && typed === hintTerm
   );
   const history = useSearchHistory(user.Id!);
   const choose = (picked: string) => {
@@ -139,16 +146,18 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
 
   // Keeps the term in the address, so back returns to the same results.
   React.useEffect(() => {
-    if (shown && query !== initialTerm) {
+    if (shown && (!settling || !typed) && query !== initialTerm) {
       navigate(to.search(query), { replace: true });
     }
-  }, [query, initialTerm, shown]);
+  }, [query, initialTerm, shown, settling, typed]);
 
-  const hints =
-    suggesting && typed.length >= 2
+  const currentHints =
+    suggesting &&
+    typed.length >= 2 &&
+    typed === hintTerm &&
+    !suggestions.isPlaceholderData
       ? (suggestions.data?.SearchHints ?? [])
       : [];
-  useKeyboardCompletions(hints.map((h) => h.Name ?? '').filter(Boolean));
   const searching = query.length >= 2;
   // The kinds answer at different speeds, so a row never shows the last term.
   const movieItems = stock
@@ -174,32 +183,74 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
   const peopleFirst = named.some(
     ({ words }) => words.join(' ') === queryWords.join(' ')
   );
-  const peopleRow = (
-    <PeopleRow
-      id="search:people"
-      title={t`People`}
-      people={named.map(({ person }) => ({
-        person: {
-          Id: person.Id,
-          Name: person.Name,
-          PrimaryImageTag: person.ImageTags?.Primary,
-        },
-      }))}
-    />
-  );
-  const channelItems = currentItems(channels);
+  const peopleRow: SearchRow = {
+    group: 'people',
+    items: named.map(({ person }) => person),
+  };
+  const ranked: SearchRow[] = [];
+  if (peopleFirst) ranked.push(peopleRow);
+  if (combine) {
+    ranked.push({
+      group: 'titles',
+      items: titles.slice(0, SEARCH_LIMIT),
+      loading: titleLoading,
+    });
+  } else {
+    ranked.push({ group: 'movies', items: movieItems, loading: moviesLoading });
+    ranked.push({ group: 'shows', items: showItems, loading: showsLoading });
+  }
+  ranked.push({ group: 'collections', items: collectionItems });
+  if (stock) ranked.push({ group: 'episodes', items: episodeItems });
+  if (!peopleFirst) ranked.push(peopleRow);
+  if (live)
+    ranked.push({
+      group: 'channels',
+      items: currentItems(channels),
+      loading: channels.isLoading || channels.isPlaceholderData,
+    });
   const loading =
-    (combine ? titleLoading : moviesLoading || showsLoading) ||
+    ranked.some((row) => row.loading) ||
     (stock && (collections.isLoading || episodes.isLoading)) ||
     people.isLoading ||
     people.isPlaceholderData;
-  const found =
-    (combine
-      ? !!titles.length || !!named.length
-      : !!movieItems.length || !!showItems.length || !!named.length) ||
-    !!channelItems.length ||
-    !!collectionItems.length ||
-    !!episodeItems.length;
+
+  const scope = JSON.stringify([client.base, user.Id, query, combine]);
+  const [pinned, setPinned] = React.useState<{
+    scope: string;
+    rows: SearchRow[];
+    hints: SearchHint[];
+  }>();
+  const browsing = pinned?.scope === scope ? pinned : undefined;
+  // Skeletons disappear as soon as any result is available, so pinning a
+  // lower row never collapses a still-loading title grid above it.
+  if (!stock && ranked.some((row) => row.items.length))
+    for (const row of ranked) row.loading = false;
+  const rows = browsing
+    ? appendResults(browsing.rows, visibleRows(ranked), SEARCH_LIMIT)
+    : ranked;
+  // Newly appended cards take a permanent slot too, even across a Back.
+  if (pinned && !browsing) setPinned(undefined);
+  else if (browsing && rows !== browsing.rows) setPinned({ ...browsing, rows });
+
+  const hints = browsing?.hints ?? currentHints;
+  useKeyboardCompletions(hints.map((h) => h.Name ?? '').filter(Boolean));
+  const found = rows.some((row) => row.items.length);
+  const pin =
+    !stock && !browsing && found
+      ? () =>
+          setPinned({
+            scope,
+            rows: visibleRows(rows),
+            hints,
+          })
+      : undefined;
+  const scrollRoot = React.useContext(ScrollRoot);
+  React.useEffect(() => {
+    if (!shown || !pin) return;
+    const target = scrollRoot ?? window;
+    target.addEventListener('scroll', pin);
+    return () => target.removeEventListener('scroll', pin);
+  }, [shown, pin, scrollRoot]);
 
   return (
     <PageBody>
@@ -303,7 +354,17 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
         <div
           data-ui="search-results"
           className="space-y-8"
+          onFocusCapture={pin}
+          onPointerDownCapture={pin}
+          onWheelCapture={pin}
+          onPointerMoveCapture={
+            pin &&
+            ((e) => {
+              if ((e.target as Element).closest('a,button')) pin();
+            })
+          }
           onClickCapture={(e) => {
+            pin?.();
             const link = (e.target as HTMLElement).closest('a');
             if (!link) return;
             opened.current = link;
@@ -311,56 +372,13 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
           }}
         >
           <CardPreviewHost>
-            {peopleFirst && peopleRow}
-            {combine ? (
-              <MixedGrid
-                items={titles.slice(0, SEARCH_LIMIT)}
-                client={client}
-                loading={titleLoading}
-              />
-            ) : (
-              <>
-                <ResultRow
-                  id="search:movies"
-                  title={t`Movies`}
-                  items={movieItems}
-                  loading={moviesLoading}
-                  client={client}
-                />
-                <ResultRow
-                  id="search:shows"
-                  title={t`Shows`}
-                  items={showItems}
-                  loading={showsLoading}
-                  client={client}
-                />
-              </>
-            )}
-            {!!collectionItems.length && (
-              <ResultRow
-                id="search:collections"
-                title={t`Collections`}
-                items={collectionItems}
-                loading={false}
+            {rows.map((row, i) => (
+              <SearchSection
+                key={row.group === 'titles' ? `${row.group}-${i}` : row.group}
+                row={row}
                 client={client}
               />
-            )}
-            {!!episodeItems.length && (
-              <ResultRow
-                id="search:episodes"
-                title={t`Episodes`}
-                items={episodeItems}
-                loading={false}
-                client={client}
-              />
-            )}
-            {!peopleFirst && peopleRow}
-            {live && (
-              <ChannelRow
-                items={channelItems}
-                loading={channels.isLoading || channels.isPlaceholderData}
-              />
-            )}
+            ))}
           </CardPreviewHost>
         </div>
       )}
@@ -370,6 +388,71 @@ export function SearchPage({ initialTerm }: { initialTerm: string }) {
         </p>
       )}
     </PageBody>
+  );
+}
+
+function visibleRows(rows: SearchRow[]) {
+  return rows
+    .filter((row) => row.items.length)
+    .map((row) => ({ ...row, landscape: isLandscape(row.items) }));
+}
+
+function isLandscape(items: BaseItemDto[]) {
+  return (
+    items.filter((i) => cardShape(i) === 'landscape').length > items.length / 2
+  );
+}
+
+function SearchSection({
+  row,
+  client,
+}: {
+  row: SearchRow;
+  client: JellyfinClient;
+}) {
+  const { group, items, loading = false } = row;
+  if (group === 'people')
+    return (
+      <PeopleRow
+        id="search:people"
+        title={t`People`}
+        people={items.map((person) => ({
+          person: {
+            Id: person.Id,
+            Name: person.Name,
+            PrimaryImageTag: person.ImageTags?.Primary,
+          },
+        }))}
+      />
+    );
+  if (group === 'channels')
+    return <ChannelRow items={items} loading={loading} />;
+  if (group === 'titles' && !loading && !items.length) return null;
+  const landscape = row.landscape ?? isLandscape(items);
+  if (group === 'titles')
+    return (
+      <MixedGrid
+        items={items}
+        client={client}
+        loading={loading}
+        landscape={landscape}
+      />
+    );
+  const title = {
+    movies: t`Movies`,
+    shows: t`Shows`,
+    collections: t`Collections`,
+    episodes: t`Episodes`,
+  }[group];
+  return (
+    <ResultRow
+      id={`search:${group}`}
+      title={title}
+      items={items}
+      loading={loading}
+      landscape={landscape}
+      client={client}
+    />
   );
 }
 
@@ -483,17 +566,16 @@ function ResultRow({
   title,
   items,
   loading,
+  landscape,
   client,
 }: {
   id: string;
   title: string;
   items: BaseItemDto[];
   loading: boolean;
+  landscape: boolean;
   client: JellyfinClient;
 }) {
-  const landscape =
-    items.length > 0 &&
-    items.filter((i) => cardShape(i) === 'landscape').length > items.length / 2;
   return (
     <MediaRow
       id={id}
