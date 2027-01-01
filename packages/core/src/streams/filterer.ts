@@ -280,6 +280,29 @@ class StreamFilterer {
     return this.filterStatistics;
   }
 
+  /** Included SEL may rescue a stream in one batch and drop it in the final set. */
+  public snapshotBatches() {
+    return {
+      rescued: [...this.expressionRescuedIds],
+      statistics: structuredClone(this.filterStatistics),
+    };
+  }
+
+  public restoreBatches(state: ReturnType<StreamFilterer['snapshotBatches']>) {
+    this.expressionRescuedIds = new Set(state.rescued);
+    this.filterStatistics = structuredClone(state.statistics);
+  }
+
+  /** Use separate statistics and rescue state for speculative group checks. */
+  public async previewStreamExpressions(
+    streams: ParsedStream[],
+    context: StreamContext
+  ): Promise<ParsedStream[]> {
+    const preview = new StreamFilterer(this.userData);
+    preview.expressionRescuedIds = new Set(this.expressionRescuedIds);
+    return preview.applyStreamExpressionFilters(streams, context);
+  }
+
   /** Instance-wide release-blocklist pass, applied before deduplication. */
   public async filterBlocklisted(
     streams: ParsedStream[]

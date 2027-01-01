@@ -6,6 +6,7 @@ import {
   getTimeTakenSincePoint,
 } from '../utils/index.js';
 import { Wrapper } from '../main/wrapper.js';
+import { fetchingStrategy } from '../utils/group-config.js';
 import {
   ExitConditionEvaluator,
   GroupConditionEvaluator,
@@ -14,6 +15,12 @@ import StreamFilter from './filterer.js';
 import StreamPrecompute from './precomputer.js';
 import StreamDeduplicator from './deduplicator.js';
 import { StreamContext } from './context.js';
+import {
+  fetchSequential,
+  planGroups,
+  StaleGroupError,
+  type SequentialSnapshot,
+} from './sequential.js';
 import {
   classifyAddonError,
   type AnalyticsDisposition,
@@ -26,6 +33,12 @@ import {
 } from '../remuxdb/wrap.js';
 import { resolveStoredMediaInfo } from '../media-info/lookup.js';
 import { applyLiveSeeders } from '../torrent/integration/seeders.js';
+
+export {
+  StaleGroupError,
+  type GroupTrace,
+  type SequentialSnapshot,
+} from './sequential.js';
 
 /**
  * Per-addon outcome tracked through {@link StreamFetcher.fetch} and surfaced
@@ -69,8 +82,12 @@ class StreamFetcher {
 
   public async fetch(
     addons: Addon[],
-    context: StreamContext
+    context: StreamContext,
+    previous?: SequentialSnapshot,
+    refresh = false,
+    capture = true
   ): Promise<{
+    sequential?: SequentialSnapshot;
     streams: ParsedStream[];
     errors: {
       title?: string;
@@ -87,6 +104,18 @@ class StreamFetcher {
   }> {
     const { type, id, queryType } = context;
 
+    const strategy = fetchingStrategy(this.userData);
+    const groups = this.userData.groups;
+    if (
+      previous &&
+      (refresh ||
+        strategy !== 'groups' ||
+        groups?.behaviour !== 'sequential' ||
+        !groups.groupings?.length)
+    ) {
+      throw new StaleGroupError();
+    }
+    let sequential: SequentialSnapshot | undefined;
     context.startAllFetches();
     startRemuxDbLookup(context, this.userData);
 
@@ -144,7 +173,7 @@ class StreamFetcher {
       const start = Date.now();
 
       try {
-        const streams = await new Wrapper(addon).getStreams(type, id);
+        const streams = await new Wrapper(addon).getStreams(type, id, refresh);
         const errorStreams = streams.filter(
           (s) => s.type === constants.ERROR_STREAM_TYPE
         );
@@ -289,8 +318,8 @@ class StreamFetcher {
     };
 
     // If groups are configured, handle group-based fetching
-    if (this.userData.dynamicAddonFetching?.enabled) {
-      const condition = this.userData.dynamicAddonFetching.condition;
+    if (strategy === 'dynamic') {
+      const condition = this.userData.dynamicAddonFetching?.condition;
       if (!condition) {
         throw new Error('Dynamic addon fetching condition is not set');
       }
@@ -485,33 +514,10 @@ class StreamFetcher {
             });
         });
       });
-    } else if (
-      this.userData.groups?.groupings &&
-      this.userData.groups.groupings.length > 0 &&
-      this.userData.groups.enabled !== false
-    ) {
-      // add addons that are not assigned to any group to the first group
-      const unassignedAddons = addons.filter(
-        (addon) =>
-          !this.userData.groups?.groupings?.some((group) =>
-            group.addons.includes(addon.preset.id)
-          )
-      );
-      const groupings = this.userData.groups.groupings.map((group, i) =>
-        i === 0 && unassignedAddons.length > 0
-          ? {
-              ...group,
-              addons: [
-                ...group.addons,
-                ...unassignedAddons.map((addon) => addon.preset.id),
-              ],
-            }
-          : group
-      );
-
-      const behaviour = this.userData.groups.behaviour || 'parallel';
-      const onConditionFailure =
-        this.userData.groups.onConditionFailure || 'stop';
+    } else if (strategy === 'groups' && groups?.groupings?.length) {
+      const groupings = planGroups(groups.groupings, addons);
+      const behaviour = groups.behaviour || 'parallel';
+      const onConditionFailure = groups.onConditionFailure || 'stop';
       let totalTimeTaken = 0;
       let previousGroupStreams: ParsedStream[] = [];
       let previousGroupTimeTaken = 0;
@@ -519,9 +525,7 @@ class StreamFetcher {
       if (behaviour === 'parallel') {
         // Fetch all groups in parallel but still evaluate conditions
         const groupPromises = groupings.map((group, i) => {
-          const groupAddons = addons.filter(
-            (addon) => addon.preset.id && group.addons.includes(addon.preset.id)
-          );
+          const groupAddons = group.addons;
           if (groupAddons.length === 0) return Promise.resolve(null);
           logger.debug(
             { group: i + 1, addons: groupAddons.length },
@@ -566,7 +570,7 @@ class StreamFetcher {
           }
           // For groups other than the first, check their condition
           const group = groupings[i];
-          if (!group.condition || !group.addons.length) continue;
+          if (!group.addons.length) continue;
 
           const evaluator = new GroupConditionEvaluator(
             previousGroupStreams,
@@ -576,9 +580,12 @@ class StreamFetcher {
             queryType,
             this.userData.healthResults
           );
-          const shouldIncludeAndContinue = await evaluator.evaluate(
-            group.condition
-          );
+          const shouldIncludeAndContinue = await evaluator
+            .evaluate(group.condition)
+            .catch(() => {
+              logger.warn({ group: i + 1 }, 'invalid parallel group condition');
+              return false;
+            });
 
           if (shouldIncludeAndContinue) {
             logger.debug(
@@ -615,48 +622,20 @@ class StreamFetcher {
           break;
         }
       } else {
-        // Sequential behavior - fetch and evaluate one group at a time
-        for (let i = 0; i < groupings.length; i++) {
-          const group = groupings[i];
-
-          // For groups after the first, check condition before fetching
-          if (i > 0 && group.condition) {
-            const evaluator = new GroupConditionEvaluator(
-              previousGroupStreams,
-              allStreams,
-              previousGroupTimeTaken,
-              totalTimeTaken,
-              queryType,
-              this.userData.healthResults
-            );
-            const shouldFetch = await evaluator.evaluate(group.condition);
-
-            if (!shouldFetch) {
-              logger.debug(
-                { group: i + 1 },
-                'condition not met for sequential group, stopping'
-              );
-              break;
-            }
-          }
-
-          const groupAddons = addons.filter(
-            (addon) => addon.preset.id && group.addons.includes(addon.preset.id)
-          );
-          logger.debug(
-            { group: i + 1, addons: groupAddons.length },
-            'fetching sequential group'
-          );
-
-          const groupResult = await fetchAndProcessAddons(groupAddons);
-
-          allStreams.push(...groupResult.streams);
-          allErrors.push(...groupResult.errors);
-          allStatisticStreams.push(...groupResult.statistics);
-          totalTimeTaken += groupResult.totalTime;
-          previousGroupStreams = groupResult.streams;
-          previousGroupTimeTaken = groupResult.totalTime;
-        }
+        const result = await fetchSequential({
+          userData: this.userData,
+          context,
+          groups: groupings,
+          filter: this.filter,
+          dispositions,
+          fetchBatch: fetchAndProcessAddons,
+          previous,
+          capture,
+        });
+        allStreams = result.streams;
+        allErrors.push(...result.errors);
+        allStatisticStreams.push(...result.statistics);
+        sequential = result.sequential;
       }
     } else {
       // If no groups configured, fetch from all addons in parallel
@@ -706,6 +685,7 @@ class StreamFetcher {
       statistics: allStatisticStreams,
       dispositions,
       mediaInfoMs,
+      sequential,
     };
   }
 }

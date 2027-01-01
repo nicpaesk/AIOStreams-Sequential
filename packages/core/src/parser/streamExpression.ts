@@ -1627,19 +1627,36 @@ export class GroupConditionEvaluator extends StreamExpressionEngine {
   }
 
   async evaluate(condition: string) {
-    return await this.evaluateCondition(condition);
+    const result = await this.evaluateCondition(condition);
+    if (typeof result !== 'boolean') {
+      throw new Error(
+        `Group conditions must return a boolean, got ${typeof result}`
+      );
+    }
+    return result;
   }
 
   static async testEvaluate(condition: string, healthIds: string[] = []) {
-    const parser = new GroupConditionEvaluator(
-      [],
-      [],
-      0,
-      0,
-      'movie',
-      testHealthResults(healthIds)
-    );
-    return await parser.evaluate(condition);
+    // Exercise both branches of common query-type and empty-result guards.
+    // Real requests can still take other paths, so evaluate() checks them too.
+    let first: boolean | undefined;
+    for (const type of ['movie', 'series', 'anime.movie', 'anime.series']) {
+      for (const populated of [false, true]) {
+        const streams: ParsedStream[] = [];
+        const evaluator = new GroupConditionEvaluator(
+          streams,
+          streams,
+          populated ? 100 : 0,
+          populated ? 100 : 0,
+          type,
+          testHealthResults(healthIds)
+        );
+        if (populated) streams.push(evaluator.createTestStream());
+        const result = await evaluator.evaluate(condition);
+        first ??= result;
+      }
+    }
+    return first!;
   }
 }
 
