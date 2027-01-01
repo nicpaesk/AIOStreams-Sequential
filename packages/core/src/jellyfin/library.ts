@@ -1155,10 +1155,19 @@ async function searchEach(
   const lists = results.map((r) =>
     r.status === 'fulfilled' ? r.value.items : []
   );
+  // Rank titles within each catalog independently of its collection cards.
+  // Otherwise a prepended card makes another addon's first movie win both
+  // the top spot and the metadata for any duplicate title.
+  const ranked = rowOf
+    ? [
+        ...lists.map((list) => list.filter((m) => !m.collection)),
+        ...lists.map((list) => list.filter((m) => m.collection)),
+      ]
+    : lists;
   const seen = new Set<string>();
   const out: MetaPreview[] = [];
   const rows = new Map<string, MetaPreview[]>();
-  for (const item of interleave(lists)) {
+  for (const item of interleave(ranked)) {
     const key = `${item.type}|${item.id}`;
     if (seen.has(key)) continue;
     seen.add(key);

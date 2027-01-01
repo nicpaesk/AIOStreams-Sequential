@@ -72,7 +72,7 @@ test('one addon search returns a movie, a series and one distinct box set', asyn
     new Set(['movie', 'series', 'boxset'])
   );
   deepStrictEqual(calls, ['list.search?search=a%20b']);
-  deepStrictEqual(result, [card, movie, series]);
+  deepStrictEqual(result, [movie, card, series]);
   const ctx = {
     uuid: 'test',
     serverId: 'test',
@@ -83,7 +83,7 @@ test('one addon search returns a movie, a series and one distinct box set', asyn
   const built = result.map(
     (entry) => buildContentItem(ctx, entry, { boxset: !!entry.collection }).Type
   );
-  deepStrictEqual(built, ['BoxSet', 'Movie', 'Series']);
+  deepStrictEqual(built, ['Movie', 'BoxSet', 'Series']);
 });
 
 test('requested Jellyfin type is selected before the search limit', async () => {
@@ -101,6 +101,82 @@ test('requested Jellyfin type is selected before the search limit', async () => 
     );
     deepStrictEqual(result, [expected]);
   }
+});
+
+test('adding collections cannot move a movie down or change which addon supplies it', async () => {
+  const first = { ...search, id: 'first' };
+  const second = { ...search, id: 'second' };
+  const next = { ...movie, id: 'next' };
+  const duplicate = { ...movie, name: 'Lower priority metadata' };
+  const title = { ...movie, id: 'another' };
+  const calls: string[] = [];
+  let includeCollections = false;
+  const engine = catalogs((id) => {
+    calls.push(id);
+    if (id === second.id) return [duplicate, title];
+    return includeCollections
+      ? [card, movie, { ...card, id: 'more' }, next, series]
+      : [movie, next, series];
+  });
+  engine.getCatalogs = () => [first, second];
+  const query = () =>
+    searchCatalogs(
+      engine,
+      'query',
+      144,
+      ['movie', 'series'],
+      undefined,
+      new Set(['movie', 'series', 'boxset'])
+    );
+  const before = await query();
+  includeCollections = true;
+  const after = await query();
+  deepStrictEqual(calls, ['first', 'second', 'first', 'second']);
+  deepStrictEqual(
+    after.filter((m) => !m.collection),
+    before
+  );
+  deepStrictEqual(
+    after.filter((m) => m.type === 'movie' && !m.collection),
+    [movie, next, title]
+  );
+  deepStrictEqual(
+    after.filter((m) => m.collection).map((m) => m.id),
+    ['group', 'more']
+  );
+});
+
+test('collections never displace a displayed title across saturated catalogs', async () => {
+  const feeds = ['a', 'b'].map((id) => ({ ...search, id }));
+  const entries = (base: MetaPreview, id: string) =>
+    Array.from({ length: 60 }, (_, i) => ({ ...base, id: id + base.id + i }));
+  let added = false;
+  const engine = catalogs((id) => [
+    ...(added && id === 'a' ? entries(card, id) : []),
+    ...entries(movie, id),
+    ...entries(series, id),
+  ]);
+  engine.getCatalogs = () => feeds;
+  const query = (limit = 144) =>
+    searchCatalogs(
+      engine,
+      'query',
+      limit,
+      ['movie', 'series'],
+      undefined,
+      new Set(['movie', 'series', 'boxset'])
+    );
+  const before = await query();
+  added = true;
+  const after = await query();
+  const titles = (list: MetaPreview[]) => list.filter((m) => !m.collection);
+  deepStrictEqual(titles(after), before.slice(0, 96));
+  for (const type of ['movie', 'series']) {
+    const row = (list: MetaPreview[]) =>
+      titles(list).filter((m) => m.type === type);
+    deepStrictEqual(row(after), row(before).slice(0, 48));
+  }
+  deepStrictEqual(await query(17), after.slice(0, 17));
 });
 
 test('a source with a required genre stays off Home and is never probed unfiltered', async () => {
