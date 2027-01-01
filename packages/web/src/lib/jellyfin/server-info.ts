@@ -14,6 +14,7 @@ export type Feature =
   | 'playedUpTo'
   | 'dropped'
   | 'refreshVersions'
+  | 'nextGroup'
   | 'versions'
   | 'genreRequired'
   | 'fillers'

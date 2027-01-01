@@ -44,6 +44,10 @@ msgstr "{count, plural, one {# pack} other {# packs}}"
 msgid "{count, plural, one {# second} other {# seconds}}"
 msgstr "{count, plural, one {# second} other {# seconds}}"
 
+#: src/features/versions/group-actions.tsx
+msgid "{count, plural, one {# stream} other {# streams}}"
+msgstr "{count, plural, one {# stream} other {# streams}}"
+
 #: src/features/player/options.tsx
 msgid "{count, plural, one {# subtitle} other {# subtitles}}"
 msgstr "{count, plural, one {# subtitle} other {# subtitles}}"
@@ -83,6 +87,10 @@ msgstr "{down} ({received} in all)"
 #: src/app/downloads/page.tsx
 msgid "{downloaded} downloaded"
 msgstr "{downloaded} downloaded"
+
+#: src/features/versions/group-actions.tsx
+msgid "{elapsedMs} ms"
+msgstr "{elapsedMs} ms"
 
 #: src/app/history/page.tsx
 msgid "{episodeCount, plural, one {# episode watched} other {# episodes watched}}"
@@ -262,6 +270,10 @@ msgstr "{ready}/{allowed} connected, {articles} articles, {missing} missing, fir
 #: src/lib/party/party.ts
 msgid "{relay} didn't answer."
 msgstr "{relay} didn't answer."
+
+#: src/features/versions/group-actions.tsx
+msgid "{remaining, plural, one {# group left} other {# groups left}}"
+msgstr "{remaining, plural, one {# group left} other {# groups left}}"
 
 #: src/app/history/page.tsx
 msgid "{removed, plural, one {Removed # from the history} other {Removed # from the history}}"
@@ -678,6 +690,7 @@ msgstr "airs {until}"
 
 #: src/app/discover/page.tsx
 #: src/app/favourites/page.tsx
+#: src/app/item/_components/collection.tsx
 #: src/app/settings/browsing.tsx
 #: src/components/media/kind-tabs.tsx
 #: src/features/versions/version-list.tsx
@@ -696,6 +709,10 @@ msgstr "All episodes"
 #: src/app/settings/_components/version-settings.tsx
 msgid "All fields"
 msgstr "All fields"
+
+#: src/features/versions/group-actions.tsx
+msgid "All groups searched"
+msgstr "All groups searched"
 
 #: src/app/settings/_components/gesture-settings.tsx
 msgid "All on"
@@ -898,6 +915,7 @@ msgstr "Auto-play the first version"
 #: src/app/settings/browsing.tsx
 #: src/app/settings/interface.tsx
 #: src/app/settings/player.tsx
+#: src/features/versions/group-actions.tsx
 msgid "Automatic"
 msgstr "Automatic"
 
@@ -1324,6 +1342,14 @@ msgstr "Compatibility"
 #: src/components/media/people.tsx
 msgid "Composer"
 msgstr "Composer"
+
+#: src/features/versions/group-actions.tsx
+msgid "Condition error"
+msgstr "Condition error"
+
+#: src/features/versions/group-actions.tsx
+msgid "Condition not met"
+msgstr "Condition not met"
 
 #: src/app/settings/account.tsx
 msgid "Configuration"
@@ -2336,9 +2362,17 @@ msgstr "Grey"
 msgid "Group"
 msgstr "Group"
 
+#: src/features/versions/group-actions.tsx
+msgid "Group {group}"
+msgstr "Group {group}"
+
 #: src/app/history/page.tsx
 msgid "Group by day"
 msgstr "Group by day"
+
+#: src/features/versions/group-actions.tsx
+msgid "Group details"
+msgstr "Group details"
 
 #: src/app/live-tv/page.tsx
 msgid "Groups"
@@ -2905,6 +2939,10 @@ msgstr "Main"
 msgid "Manage servers"
 msgstr "Manage servers"
 
+#: src/features/versions/group-actions.tsx
+msgid "Manual"
+msgstr "Manual"
+
 #: src/app/settings/subtitles.tsx
 msgid "Many TVs show subtitles over HDR video far brighter than the picture, so TVs dim them by default."
 msgstr "Many TVs show subtitles over HDR video far brighter than the picture, so TVs dim them by default."
@@ -3211,6 +3249,10 @@ msgstr "Nightly"
 msgid "Nightly builds come from every change, ahead of releases, and can break."
 msgstr "Nightly builds come from every change, ahead of releases, and can break."
 
+#: src/features/versions/group-actions.tsx
+msgid "No applicable addons"
+msgstr "No applicable addons"
+
 #: src/app/settings/_components/version-settings.tsx
 msgid "No badges match."
 msgstr "No badges match."
@@ -3364,6 +3406,10 @@ msgstr "Not found on this computer. Choose where {name} is installed."
 #: src/features/versions/external-prompt.tsx
 msgid "Not now"
 msgstr "Not now"
+
+#: src/features/versions/group-actions.tsx
+msgid "Not searched"
+msgstr "Not searched"
 
 #: src/features/party/chat.tsx
 msgid "Not sent. Try again"
@@ -4835,13 +4881,25 @@ msgstr "Search"
 msgid "Search again"
 msgstr "Search again"
 
+#: src/features/versions/group-actions.tsx
+msgid "Search again to continue"
+msgstr "Search again to continue"
+
 #: src/app/search/page.tsx
 msgid "Search by voice"
 msgstr "Search by voice"
 
+#: src/features/versions/group-actions.tsx
+msgid "Search group {nextGroup} even if its condition was not met"
+msgstr "Search group {nextGroup} even if its condition was not met"
+
 #: src/features/community/browser.tsx
 msgid "Search names, summaries and authors"
 msgstr "Search names, summaries and authors"
+
+#: src/features/versions/group-actions.tsx
+msgid "Search next group"
+msgstr "Search next group"
 
 #: src/app/settings/page.tsx
 msgid "Search settings"
@@ -4858,6 +4916,10 @@ msgstr "Searches"
 #: src/lib/discord.ts
 msgid "Searching"
 msgstr "Searching"
+
+#: src/features/versions/group-actions.tsx
+msgid "Searching group {nextGroup}…"
+msgstr "Searching group {nextGroup}…"
 
 #: src/features/player/pause-screen.tsx
 #: src/lib/format.ts
@@ -6404,6 +6466,7 @@ msgid "Unnamed"
 msgstr "Unnamed"
 
 #: src/app/discover/page.tsx
+#: src/app/item/_components/collection.tsx
 msgid "Unwatched"
 msgstr "Unwatched"
 
@@ -6717,6 +6780,7 @@ msgstr "Watch together"
 #: src/app/discover/page.tsx
 #: src/app/history/page.tsx
 #: src/app/item/_components/actions.tsx
+#: src/app/item/_components/collection.tsx
 msgid "Watched"
 msgstr "Watched"
 

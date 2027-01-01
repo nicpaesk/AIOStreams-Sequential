@@ -1,10 +1,18 @@
 import type {
   BaseItemDto,
   MediaSourceInfo,
+  PlaybackInfoResponse as JellyfinPlaybackInfo,
   SessionInfoDto,
   UserDto,
 } from '@jellyfin/sdk/lib/generated-client/models';
-import type { AiostreamsSourceExtension } from '@aiostreams/core';
+import type {
+  AiostreamsSourceExtension,
+  PlaybackGroups,
+} from '@aiostreams/core';
+
+export type PlaybackInfoResponse = JellyfinPlaybackInfo & {
+  AIOStreamsGroups?: PlaybackGroups;
+};
 
 export type {
   AuthenticationResult,
@@ -14,7 +22,6 @@ export type {
   MediaSegmentDto,
   MediaSegmentDtoQueryResult,
   MediaStream,
-  PlaybackInfoResponse,
   QuickConnectResult,
   SearchHint,
   SearchHintResult,

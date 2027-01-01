@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import type { JellyfinClient, Purpose } from './client';
+import { JellyfinError, type JellyfinClient, type Purpose } from './client';
 import { useSession } from './session';
 import { playerSupport, type PlaySupport } from '@/lib/playback/player-choice';
 import { deviceProfile } from '@/lib/playback/device-profile';
@@ -56,6 +56,7 @@ export async function requestPlaybackInfo(
   itemId: string,
   opts: {
     refresh?: boolean;
+    nextGroup?: string;
     sourceId?: string;
     profile?: object;
     /** The list the server kept, however old. */
@@ -85,13 +86,14 @@ export async function requestPlaybackInfo(
         ...(opts.maxBitrate && { MaxStreamingBitrate: opts.maxBitrate }),
         ...(opts.sourceId
           ? { MediaSourceId: opts.sourceId }
-          : !opts.kept && { Fresh: true }),
+          : !opts.kept && !opts.nextGroup && { Fresh: true }),
         ...(!addonSubtitles && { SkipSubtitles: true }),
         ...(opts.file && {
           VideoHash: opts.file.hash,
           VideoSize: opts.file.size,
         }),
         ...(opts.refresh && { Refresh: true }),
+        ...(opts.nextGroup && { NextGroup: opts.nextGroup }),
         AllVersions: true,
         ...(support.headers && { EnableRequiredHttpHeaders: true }),
         ...(support.youtube && { EnableYouTube: true }),
@@ -123,6 +125,7 @@ function usePlaybackInfoRequest() {
       itemId: string,
       opts: {
         refresh?: boolean;
+        nextGroup?: string;
         sourceId?: string;
         kept?: boolean;
         purpose?: Purpose;
@@ -265,13 +268,30 @@ export function useRefreshPlaybackInfo(itemId: string, purpose?: Purpose) {
   const queryClient = useQueryClient();
   const request = usePlaybackInfoRequest();
   const options = usePlaybackInfoOptions();
+  const key = options(itemId, undefined, { purpose }).queryKey;
   return useMutation({
-    mutationFn: () => request(itemId, { refresh: true, purpose }),
-    onSuccess: (data) =>
-      queryClient.setQueryData(
-        options(itemId, undefined, { purpose }).queryKey,
-        data
+    mutationFn: (nextGroup: string | undefined) =>
+      request(
+        itemId,
+        nextGroup ? { nextGroup, purpose } : { refresh: true, purpose }
       ),
+    // Keep the list interactive while the server reprocesses earlier batches.
+    // A delayed response must not replace a more recent search.
+    onSuccess: (data, token) => {
+      queryClient.setQueryData<PlaybackInfoResponse>(key, (previous) =>
+        token && previous?.AIOStreamsGroups?.token !== token ? previous : data
+      );
+    },
+    onError: (error, token) => {
+      if (!token || !(error instanceof JellyfinError) || error.status !== 409)
+        return;
+      queryClient.setQueryData<PlaybackInfoResponse>(key, (previous) => {
+        const groups = previous?.AIOStreamsGroups;
+        return groups?.token === token
+          ? { ...previous, AIOStreamsGroups: { ...groups, token: undefined } }
+          : previous;
+      });
+    },
   });
 }
 

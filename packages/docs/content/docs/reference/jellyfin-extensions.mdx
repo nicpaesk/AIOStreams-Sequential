@@ -29,6 +29,7 @@ Standard Jellyfin clients ignore all of these, so offering them never breaks one
       "playedUpTo": 1,
       "dropped": 1,
       "refreshVersions": 1,
+      "nextGroup": 1,
       "versions": 1,
       "genreRequired": 1,
       "fillers": 1,
@@ -71,6 +72,7 @@ value is that feature's version.
 | `playedUpTo`      | [`/AIOStreams/PlayedUpTo/{id}`](#played-up-to): mark a series watched up to an episode    |
 | `dropped`         | [A disliked series is dropped](#dropped)                                                  |
 | `refreshVersions` | [`Refresh` in a `PlaybackInfo` body](#versions) runs the lookup for versions again        |
+| `nextGroup` | [`NextGroup` in a `PlaybackInfo` body](#versions) adds one more Sequential group |
 | `versions`        | [Every version carries the `aiostreams` object](#versions), with its own `id`             |
 | `genreRequired`   | [A library that needs a genre picked says so](#libraries)                                 |
 | `fillers`         | [A filler or recap episode says so](#episodes)                                            |
@@ -123,6 +125,7 @@ In the `PlaybackInfo` body:
 | --------------------------- | ---------------------------------------------------------------------------------------- |
 | `Fresh`                     | The app is listing versions: answer with a list no older than the server keeps one for   |
 | `Refresh`                   | Look versions up again even if a recent list exists (with the `refreshVersions` feature) |
+| `NextGroup`                 | Opaque step token from `AIOStreamsGroups.token`, sent with `AllVersions: true` |
 | `MediaSourceId`             | Standard. The app is playing that version: answer from the list it came from             |
 | `SkipSubtitles`             | Don't wait for subtitle addons, for the version named or else the first                  |
 | `VideoHash`                 | The named version's OpenSubtitles hash, which the app read from its file                 |
@@ -135,6 +138,21 @@ In the `PlaybackInfo` body:
 
 Other clients send none of these, so a version that only plays with its headers, as a YouTube video,
 a torrent or a usenet release, is listed only when the body says the app can play it.
+
+For Sequential searches, an authenticated version listing with `AllVersions` can
+include `AIOStreamsGroups`, even when `MediaSources` has no playable results.
+`trace` lists each group's one-based number, addon names, status, and, for completed
+groups, the batch count and elapsed milliseconds. `nextGroup` and `remaining`
+identify the next applicable group and how many are left.
+
+Offer expansion only with a live `token`. Post it as `NextGroup` to the same
+item's `PlaybackInfo` with the same playback capabilities and no `Refresh`,
+`MediaSourceId` or playback flag. Replace the list on success. A repeat of the
+most recently consumed step returns that step's list. A stale token returns
+409 and the app can offer a new search. The server keeps a private candidate
+snapshot for up to ten minutes per step (`expiresAt` in Unix milliseconds).
+Scopes include the profile, configuration, item and episode. An eviction or
+changed plan can invalidate the token earlier. Clients must treat it as opaque.
 
 A release's files are only known once the app has read its NZB or the torrent's metadata. When it
 holds more than one video, as a season pack, and the version names none of them (a torrent's

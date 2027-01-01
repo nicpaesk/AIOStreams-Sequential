@@ -19,6 +19,49 @@ The **Grouping** feature lets you control _when_ different sets of your addons a
 
 ## How It Works
 
+Open **Addons → Strategy → Groups** and choose a group behaviour. A preset can
+belong to one group. Every unassigned preset joins Group 1 and is listed in the
+editor. Disabled addons, unsupported IDs and incompatible media types are
+excluded for each title.
+
+### Sequential
+
+The addons in Group 1 run together. When they finish, the next applicable
+group runs only if its condition returns `true`. The first false or invalid
+condition ends automatic searching. Results from earlier groups remain available.
+A group with no applicable addons is skipped entirely. A group that was queried
+and returned zero streams counts as an empty result.
+
+**Filtered candidates** is the default condition input. It applies the configured
+cross-group duplicate rules, sorting, required and excluded stream expressions
+and disabled stream types to a copy. For example, a 720p result removed by a
+required 1080p expression no longer stops a backup using
+`count(totalStreams) == 0`. The preview excludes the later service wrapping,
+failover, limits, proxying and client playback checks, so the final count can differ.
+With filename deduplication a conflicting pair of releases can still lose the
+preferred version before the expression runs.
+
+Select **Group batches (legacy)** to evaluate the original per-group lists before
+global deduplication and stream expressions. Existing expressions that count
+repeated releases across providers may need this option.
+
+### Searching another group in the app
+
+Open the version picker and select **Group details** to inspect the addon names,
+status, elapsed time and filtered batch count for each group. Counts precede
+global processing. If the automatic search stopped early, **Search next group**
+queries exactly one additional applicable group, ignoring its condition. This
+works even when the previous group found nothing. The existing list stays
+visible while the server combines the candidates and reapplies your settings.
+Sorting and limits can move or replace a previous result.
+
+Use **Search again** to restart the automatic search, including when a saved
+search has expired. Manual expansion changes no settings. It requires a server
+and app that support the feature and a lookup using stream addons. A video
+already carrying playable inline sources needs no addon search.
+
+### Parallel (default)
+
 <Steps>
   <Step>
     **Parallel fetch start** — AIOStreams begins fetching from **all groups**
@@ -53,8 +96,8 @@ Group conditions are written using the [Stream Expression Language (SEL)](/refer
 
 | Constant                 | Description                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------------- |
-| `previousStreams`        | List of streams found by the last group that ran                                      |
-| `totalStreams`           | List of all streams found by all groups so far                                        |
+| `previousStreams`        | Candidates contributed by the last group that ran                                    |
+| `totalStreams`           | Candidates across all groups that ran so far                                         |
 | `queryType`              | What is being searched for (`"movie"`, `"series"`, `"anime.series"`, `"anime.movie"`) |
 | `previousGroupTimeTaken` | How long the last group took (milliseconds)                                           |
 | `totalTimeTaken`         | Total time spent across all groups so far (milliseconds)                              |

@@ -60,6 +60,7 @@ import { CachedImage } from '@/components/cached-image';
 import { PillRow } from '@/components/pill-row';
 import { BadgeChip, useBadges } from './version-badges';
 import { useQuickFilters } from './quick-filters';
+import { GroupActions } from './group-actions';
 
 export interface Request {
   item: BaseItemDto;
@@ -109,6 +110,7 @@ export function Versions({
   const refresh = useRefreshPlaybackInfo(item.Id!, purpose);
   const refreshing = info.isFetching || refresh.isPending;
   const canRefresh = useFeature('refreshVersions');
+  const showGroups = useFeature('nextGroup');
   const play = usePlay();
   const queryClient = useQueryClient();
   const infoOptions = usePlaybackInfoOptions();
@@ -240,10 +242,20 @@ export function Versions({
       onExternal,
     }).catch((e: Error) => toast.error(e.message));
   };
-  const retry = () =>
-    refresh.mutate(undefined, {
+  const search = (step?: string) =>
+    refresh.mutate(step, {
       onError: (e) => toast.error(e.message),
     });
+  const retry = () => search();
+  const groups = showGroups && info.data?.AIOStreamsGroups;
+  const groupActions = groups && (
+    <GroupActions
+      groups={groups}
+      busy={refreshing}
+      advancing={refresh.isPending && !!refresh.variables}
+      advance={search}
+    />
+  );
 
   const found = sources.length;
   const count = info.data
@@ -397,6 +409,7 @@ export function Versions({
             )}
             {searchAgain}
           </div>
+          {groupActions}
           {quickRow}
           {downloadHint}
           {resumeToggle}
@@ -429,6 +442,7 @@ export function Versions({
             </Button>
             {searchAgain}
           </div>
+          {groupActions}
           {downloadHint}
           {resumeToggle}
           {filtering && (
