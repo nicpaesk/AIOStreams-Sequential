@@ -628,6 +628,7 @@ export const settings = {
     autoPlayFirst: syncedFlag('autoPlayFirst', false, [
       'aiostreams-web-skip-versions',
     ]),
+    autoPlaySingle: syncedFlag('autoPlaySingle', true),
     preloadVersions: syncedFlag('preloadVersions'),
     chapterSkips: syncedFlag('chapterSkips', true, [
       'aiostreams-desktop-chapter-skips',

@@ -15,6 +15,14 @@ msgstr ""
 msgid "(you)"
 msgstr "(you)"
 
+#: src/app/settings/playback.tsx
+msgid "Auto-play when only one version is available"
+msgstr ""
+
+#: src/app/settings/playback.tsx
+msgid "Turn this off to review the details and select the version before playback starts."
+msgstr ""
+
 #. placeholder {0}: badges.length
 #: src/app/settings/_components/version-settings.tsx
 #, fuzzy

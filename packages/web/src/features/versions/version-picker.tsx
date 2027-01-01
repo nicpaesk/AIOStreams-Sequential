@@ -10,6 +10,7 @@ import {
   PRELOADED_MS,
   usePlaybackInfoOptions,
 } from '@/lib/jellyfin/playback-info';
+import { useSession } from '@/lib/jellyfin/session';
 import { useItem } from '@/lib/jellyfin/queries';
 import {
   downloadsHost,
@@ -141,7 +142,19 @@ export function VersionPickerProvider({
 }: {
   children: React.ReactNode;
 }) {
-  const [request, setRequest] = React.useState<Request | null>(null);
+  const [request, updateRequest] = React.useState<Request | null>(null);
+  const pending = React.useRef<Request | null>(null);
+  const { client, user } = useSession();
+  React.useEffect(
+    () => () => {
+      pending.current = null;
+    },
+    [client, user.Id]
+  );
+  const setRequest = React.useCallback((next: Request | null) => {
+    pending.current = null;
+    updateRequest(next);
+  }, []);
   const [external, setExternal] = React.useState<BaseItemDto | null>(null);
   const [unaired, setUnaired] = React.useState<Unaired | null>(null);
   const straight = useStraightPlay();
@@ -213,11 +226,63 @@ export function VersionPickerProvider({
         setTimeout(() => toast.dismiss(notice));
       }
     };
+    // Share the picker's query, including the preload freshness policy.
+    // Only the original Play action may consume the first response.
+    const listOrPlay = async (listed: Request) => {
+      const { item, startMs, replace, playlist } = listed;
+      const { queryClient, infoOptions } = latest.current;
+      const options = infoOptions(item.Id!);
+      const staleTime = settings.playback.preloadVersions.read()
+        ? PRELOADED_MS
+        : 0;
+      const cached = queryClient.getQueryState(options.queryKey);
+      pending.current = listed;
+      if (
+        !cached?.data ||
+        cached.isInvalidated ||
+        Date.now() - cached.dataUpdatedAt >= staleTime
+      )
+        updateRequest(listed);
+      const info = await queryClient
+        .fetchQuery({ ...options, staleTime })
+        .catch(() => undefined);
+      if (pending.current !== listed) return;
+      const sources = playableSources(info);
+      const source = sources.length === 1 ? sources[0] : undefined;
+      // The first group can offer one version and still have more to show.
+      if (
+        !source?.Id ||
+        info?.AIOStreamsGroups?.nextGroup !== undefined ||
+        !settings.playback.autoPlaySingle.read()
+      ) {
+        setRequest(listed);
+        return;
+      }
+      queryClient.removeQueries({
+        queryKey: infoOptions(item.Id!, source.Id).queryKey,
+        exact: true,
+      });
+      updateRequest(null);
+      try {
+        await latest.current.playVersion(item, {
+          source,
+          startMs,
+          replace,
+          playlist,
+          onExternal: () => setExternal(item),
+        });
+      } catch {
+        if (pending.current === listed) setRequest(listed);
+      } finally {
+        if (pending.current === listed) pending.current = null;
+      }
+    };
     const askIfUnaired = (
       items: BaseItemDto[],
       go: () => void,
       action: Unaired['action'] = 'play'
     ) => {
+      pending.current = null;
       const item = items.find(airsLater);
       if (item) setUnaired({ item, go, action });
       else go();
@@ -234,6 +299,7 @@ export function VersionPickerProvider({
           })
         ),
       play: (item, opts) => {
+        pending.current = null;
         const startMs = opts?.startMs ?? 0;
         const version = opts?.version;
         const replace = opts?.replace;
@@ -256,7 +322,9 @@ export function VersionPickerProvider({
             latest.current.straight(item, startMs) !== !!opts?.held
           )
             void playStraight(item, startMs, { version, replace, playlist });
-          else setRequest({ item, startMs, replace, playlist });
+          else if (opts?.held || !settings.playback.autoPlaySingle.read())
+            setRequest({ item, startMs, replace, playlist });
+          else void listOrPlay({ item, startMs, replace, playlist });
         });
       },
       download: (items, opts) => {
@@ -278,7 +346,7 @@ export function VersionPickerProvider({
         );
       },
     };
-  }, []);
+  }, [setRequest]);
   useArtBackground(request?.item, true);
   const [artPages] = useSetting(settings.theme.artBackground);
   const wash = artPages.includes('item');
