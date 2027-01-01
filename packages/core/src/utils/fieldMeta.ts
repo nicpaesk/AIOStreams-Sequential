@@ -243,7 +243,7 @@ export const FIELD_META: Omit<Record<keyof UserData, FieldMeta>, IgnoredKeys> = 
   precacheSelector: { label: 'Precache Selector', group: 'misc', type: 'scalar', page: 'playback', sectionId: 'precacheNextEpisode' },
   precacheSingleStream: { label: 'Precache Single Stream', group: 'misc', type: 'scalar', page: 'playback', sectionId: 'precacheNextEpisode' },
 
-  dynamicAddonFetching: { label: 'Dynamic Addon Fetching', group: 'misc', type: 'scalar', page: 'addons', sectionId: 'fetchStrategy', keywords: ['exit condition', 'dynamic fetching', 'fetch strategy'] },
+  dynamicAddonFetching: { label: 'Dynamic Addon Fetching', group: 'misc', type: 'scalar', page: 'addons', sectionId: 'fetchStrategy', keywords: ['exit condition', 'dynamic fetching', 'fetch strategy'], ignoreForParentConfig: true },
   addonCategoryColors: { label: 'Addon Category Colors', group: 'misc', type: 'scalar', page: 'addons', sectionId: 'presets' },
   catalogModifications: { label: 'Catalog Modifications', group: 'misc', type: 'scalar', page: 'catalogs', sectionId: 'catalogs' },
   newCatalogsDisabled: { label: 'New Catalogs Disabled', group: 'misc', type: 'scalar', page: 'catalogs', sectionId: 'catalogs' },
@@ -273,6 +273,6 @@ export const FIELD_META: Omit<Record<keyof UserData, FieldMeta>, IgnoredKeys> = 
   services: { label: 'Services', group: 'misc', type: 'list', identityKey: 'id', page: 'services', ignoreForParentConfig: true },
   parentConfig: { label: 'Parent Config', group: 'misc', type: 'scalar', page: 'advanced', sectionId: 'parentConfig', keywords: ['inherit', 'link', 'parent'], ignoreForParentConfig: true },
   variants: { label: 'Variants', group: 'misc', type: 'list', identityKey: 'id', page: 'advanced', sectionId: 'variants', keywords: ['variant', 'sub-profile', 'cel', 'config expression', 'override'], ignoreForParentConfig: true },
-  groups: { label: 'Groups', group: 'misc', type: 'scalar', page: 'addons', keywords: ['groupings'], ignoreForParentConfig: true, sectionId: 'fetchStrategy' },
+  groups: { label: 'Addon Groups', group: 'misc', type: 'scalar', page: 'addons', keywords: ['groupings', 'sequential', 'parallel', 'fallback', 'search next group', 'condition input'], ignoreForParentConfig: true, sectionId: 'fetchStrategy' },
   healthChecks: { label: 'Health Checks', group: 'misc', type: 'list', identityKey: 'id', page: 'advanced', sectionId: 'healthChecks', keywords: ['health', 'uptime', 'status', 'variant', 'conditional'], ignoreForParentConfig: true },
 };

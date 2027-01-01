@@ -201,19 +201,38 @@ function MemberGrid({
   genre?: string;
 }) {
   const { client } = useSession();
-  const pages = useItemPages(parentId, { types, genre });
+  const [picked, setPicked] = useSearchParam('filter');
+  const filter =
+    picked === 'played' || picked === 'unplayed' ? picked : undefined;
+  const pages = useItemPages(parentId, {
+    types,
+    genre,
+    filter,
+    temporary: true,
+  });
   const items = pages.data?.pages.flatMap((p) => p.Items ?? []) ?? [];
-  // Keyed on pages: a page can be all of one kind and none of it kept here.
+  // A watch-state refresh may cancel a page in flight without changing the
+  // page count. Recheck a still-visible sentinel after the refresh settles.
   const sentinel = useInView<HTMLDivElement>(
     () => {
-      if (pages.hasNextPage && !pages.isFetchingNextPage)
-        void pages.fetchNextPage();
+      if (pages.hasNextPage && !pages.isFetching)
+        void pages.fetchNextPage({ cancelRefetch: false });
     },
     '800px',
-    [pages.data?.pages.length, parentId, types]
+    [pages.dataUpdatedAt, pages.isRefetching, parentId, types, genre, filter]
   );
   return (
     <>
+      <PillTabs
+        name="collection-watch"
+        options={[
+          { value: undefined, label: t`All` },
+          { value: 'unplayed', label: t`Unwatched` },
+          { value: 'played', label: t`Watched` },
+        ]}
+        value={filter}
+        onChange={setPicked}
+      />
       <div data-nav-start>
         <MixedGrid items={items} client={client} loading={pages.isLoading} />
       </div>

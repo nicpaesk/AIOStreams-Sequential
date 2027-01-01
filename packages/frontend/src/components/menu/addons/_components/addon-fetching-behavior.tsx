@@ -1,5 +1,11 @@
-import React, { useCallback, useState } from 'react';
-import { useUserData } from '@/context/userData';
+import React, { useCallback } from 'react';
+import { useParentInheritance, useUserData } from '@/context/userData';
+import { useStatus } from '@/context/status';
+import {
+  fetchingStrategy,
+  groupConfigIssues,
+  unassignedPresets,
+} from '../../../../../../core/src/utils/group-config';
 import { SettingsCard } from '../../../shared/settings-card';
 import {
   ItemActions,
@@ -9,10 +15,10 @@ import {
   useSortableRows,
 } from '../../../shared/sortable-rows';
 import { Select } from '@aiostreams/ui/select';
+import { Switch } from '@aiostreams/ui/switch';
 import { TextInput } from '@aiostreams/ui/text-input';
 import { Combobox } from '@aiostreams/ui/combobox';
-import { IconButton } from '@aiostreams/ui/button';
-import { Tooltip } from '@aiostreams/ui/tooltip';
+import { Button } from '@aiostreams/ui/button';
 import { FaPlus } from 'react-icons/fa';
 import { UserData } from '@aiostreams/core';
 
@@ -25,7 +31,31 @@ const FIRST_GROUP_CONDITION = 'true';
 
 function GroupList() {
   const { userData, setUserData } = useUserData();
+  const { status } = useStatus();
   const groupings = userData.groups?.groupings ?? [];
+  const inheriting =
+    userData.parentConfig?.mergeStrategies?.presets === 'extend';
+  const issues = groupConfigIssues(userData, inheriting);
+  const metadata = new Map(
+    status?.settings.presets.map((preset) => [preset.ID, preset])
+  );
+  const labels = new Map(
+    userData.presets.map((preset) => {
+      const meta = metadata.get(preset.type);
+      const name = preset.options.name || meta?.NAME || preset.type;
+      const resources = preset.options.resources ?? meta?.SUPPORTED_RESOURCES;
+      const disabled = !preset.enabled || meta?.DISABLED?.disabled;
+      const suffix = disabled
+        ? ' (disabled)'
+        : resources?.length && !resources.includes('stream')
+          ? ' (no streams)'
+          : '';
+      return [preset.instanceId, `${name}${suffix}`];
+    })
+  );
+  const implicit = unassignedPresets(userData).map((preset) =>
+    labels.get(preset.instanceId)
+  );
 
   const setGroupings = useCallback(
     (newGroups: Grouping[]) => {
@@ -60,21 +90,23 @@ function GroupList() {
       )
     );
 
-    return userData.presets
-      .filter((preset) => !presetsInOtherGroups.has(preset.instanceId))
-      .map((preset) => ({
-        label: preset.options.name,
-        value: preset.instanceId,
-        textValue: preset.options.name,
-      }));
+    // Imported duplicate or obsolete IDs must stay visible and removable.
+    const selected = groupings[currentGroupIndex].addons;
+    const ids = new Set([...labels.keys(), ...selected]);
+    return [...ids]
+      .filter((id) => !presetsInOtherGroups.has(id) || selected.includes(id))
+      .map((id) => {
+        const label =
+          labels.get(id) ?? (inheriting ? 'Inherited addon' : 'Missing addon');
+        return { label, value: id, textValue: label };
+      });
   };
 
   return (
     <>
-      <div className="text-sm text-[--muted] mb-2">
-        Each row is one group: the addons it fetches from, and the condition
-        deciding whether it is used. Group 1 always runs, so its condition is
-        fixed.
+      <div className="text-sm text-gray-300 mb-2">
+        Unassigned addons join Group 1 automatically. Groups with no enabled
+        addons that serve streams for this title are skipped.
       </div>
       <SortableList rows={rows}>
         {groupings.map((group, index) => {
@@ -84,32 +116,51 @@ function GroupList() {
               <div className={rowActionsClass}>
                 <ItemActions rows={rows} index={index} />
               </div>
-              <div className="md:flex-[2] min-w-0">
+              <div className="md:flex-[2] min-w-0 md:self-start">
                 <Combobox
                   multiple
-                  maxDisplayedItems={3}
+                  label={`Group ${index + 1} addons`}
                   value={group.addons}
                   options={getAvailablePresets(index)}
                   emptyMessage="You haven't installed any addons yet or they are already in a group"
-                  aria-label="Addons"
                   placeholder="Select addons"
                   onValueChange={(value) => {
                     updateGroup(index, { addons: value });
                   }}
                 />
+                {index === 0 && implicit.length > 0 && (
+                  <p className="mt-1 text-xs text-gray-300 break-words">
+                    <strong>Automatic</strong> · {implicit.join(', ')}
+                  </p>
+                )}
               </div>
-              <div className="md:flex-[3] min-w-0">
+              <div className="md:flex-[3] min-w-0 md:self-start">
                 <TextInput
                   // Group 1 reads as `true` whatever it stores, so a condition
                   // carried up from a lower position survives being moved back.
                   value={index === 0 ? FIRST_GROUP_CONDITION : group.condition}
                   disabled={index === 0}
-                  aria-label="Condition"
+                  label={
+                    index === 0
+                      ? 'No condition'
+                      : `Group ${index + 1} condition`
+                  }
                   placeholder="count(totalStreams) < 4"
                   onValueChange={(value) => {
                     updateGroup(index, { condition: value });
                   }}
                 />
+                {issues
+                  .filter((issue) => issue.index === index)
+                  .map(({ message }, i) => (
+                    <p
+                      key={i}
+                      role="alert"
+                      className="mt-1 text-xs text-amber-300"
+                    >
+                      {message}
+                    </p>
+                  ))}
               </div>
             </SortableRow>
           );
@@ -117,29 +168,29 @@ function GroupList() {
       </SortableList>
 
       <div className="mt-2 flex gap-2 items-center">
-        <Tooltip
-          trigger={
-            <IconButton
-              rounded
-              size="sm"
-              intent="primary-subtle"
-              icon={<FaPlus />}
-              aria-label="Add group"
-              onClick={() =>
-                setGroupings([
-                  ...groupings,
-                  {
-                    addons: [],
-                    condition:
-                      groupings.length === 0 ? FIRST_GROUP_CONDITION : '',
-                  },
-                ])
-              }
-            />
+        <Button
+          size="sm"
+          intent="primary-subtle"
+          leftIcon={<FaPlus aria-hidden />}
+          onClick={() =>
+            setGroupings([
+              ...groupings,
+              {
+                addons: [],
+                condition: groupings.length
+                  ? 'count(totalStreams) < 4'
+                  : FIRST_GROUP_CONDITION,
+              },
+            ])
           }
         >
           Add group
-        </Tooltip>
+        </Button>
+        {!groupings.length && (
+          <span className="text-sm text-[--muted]">
+            Add a group or choose Default.
+          </span>
+        )}
       </div>
     </>
   );
@@ -147,14 +198,26 @@ function GroupList() {
 
 export function AddonFetchingBehaviorCard() {
   const { userData, setUserData } = useUserData();
-  const [mode, setMode] = useState(() => {
-    if (userData.dynamicAddonFetching?.enabled) return 'dynamic';
-    if (userData.groups?.enabled) return 'groups';
-    return 'default';
-  });
+  const { isInherited } = useParentInheritance();
+  const mode = fetchingStrategy(userData);
+  const sequential = userData.groups?.behaviour === 'sequential';
+  const prefetch = sequential && userData.groups?.prefetch === true;
+  const extending =
+    userData.parentConfig?.mergeStrategies?.presets === 'extend';
+
+  if (isInherited('presets')) {
+    return (
+      <SettingsCard title="Addon Fetching Strategy" id="fetchStrategy">
+        <p className="text-sm">
+          This configuration uses its parent’s addon strategy. To choose a
+          different strategy, change Addons to Extend or Override under Parent
+          Configuration.
+        </p>
+      </SettingsCard>
+    );
+  }
 
   const handleModeChange = (newMode: string) => {
-    setMode(newMode);
     setUserData((prev) => ({
       ...prev,
       groups: {
@@ -172,7 +235,7 @@ export function AddonFetchingBehaviorCard() {
     default:
       'Fetch from all addons simultaneously and wait for all addons to finish fetching before returning results.',
     groups:
-      'Organise addons into groups with conditions. Each group can be evaluated based on results from previous groups. Read the [docs](https://aiostreams.org/guides/groups) for more information.',
+      'Arrange your addons in order of preference. Addons within a group run together.',
     dynamic:
       'All addons start fetching at the same time. As soon as any addon returns results, the exit condition is evaluated. If the condition is met, results are returned immediately and any remaining addon results are ignored.',
   };
@@ -199,6 +262,13 @@ export function AddonFetchingBehaviorCard() {
       id="fetchStrategy"
       description="Choose how streams are fetched from your addons"
     >
+      {extending && (
+        <p className="text-sm text-amber-300">
+          {userData.groups || userData.dynamicAddonFetching
+            ? 'Your strategy also applies to inherited addons. Unassigned inherited addons join group 1 when Groups is active.'
+            : 'The parent’s strategy is active until you select your own.'}
+        </p>
+      )}
       <Select
         label="Strategy"
         value={mode}
@@ -211,7 +281,7 @@ export function AddonFetchingBehaviorCard() {
       />
 
       <div className="text-sm text-[--muted] mt-2 mb-4">
-        {descriptions[mode as keyof typeof descriptions]}
+        {descriptions[mode]}
       </div>
 
       {mode === 'groups' && (
@@ -233,13 +303,71 @@ export function AddonFetchingBehaviorCard() {
               { label: 'Sequential', value: 'sequential' },
             ]}
             help={
-              userData.groups?.behaviour === 'sequential'
-                ? 'Sequential: Start with group 1. Only fetch from group 2 if its condition evaluates to true based on group 1\'s results (e.g., "count(totalStreams) < 4"). Continue this pattern for subsequent groups.'
-                : "Parallel: Begin fetching from all groups simultaneously. When group 1's results arrive, evaluate group 2's condition. If true, wait for group 2's results; if false, return results without waiting."
+              !sequential
+                ? 'Start all groups together. Conditions decide which results to include and how long to wait.'
+                : prefetch
+                  ? 'The version picker shows one group at a time. Other searches still run groups in order and stop at the first false condition.'
+                  : 'Start one group at a time. A false condition stops automatic fetching for that group and all later groups.'
             }
           />
 
-          {userData.groups?.behaviour !== 'sequential' && (
+          {sequential && (
+            <div className="space-y-1 rounded-lg border border-[--border] px-3 py-2">
+              <Switch
+                side="right"
+                label="Prefetch groups in the app"
+                value={prefetch}
+                onValueChange={(value) =>
+                  setUserData((prev) => ({
+                    ...prev,
+                    groups: { ...prev.groups, prefetch: value },
+                  }))
+                }
+              />
+              <p className="text-sm text-gray-300">
+                The AIOStreams app’s version picker starts all eligible groups
+                together when enabled. This can increase addon traffic even if
+                you never select <strong>Show more</strong>.
+              </p>
+              {prefetch && (
+                <p className="text-sm text-gray-300">
+                  Only the first eligible group appears initially, even if it
+                  returns nothing. <strong>Show more</strong> reveals one more
+                  group in order, waiting for it if needed. The picker ignores
+                  group conditions.
+                </p>
+              )}
+            </div>
+          )}
+
+          {sequential ? (
+            <Select
+              label={
+                prefetch
+                  ? 'Condition input for other searches'
+                  : 'Condition input'
+              }
+              value={userData.groups?.conditionInput ?? 'candidates'}
+              onValueChange={(value) => {
+                setUserData((prev) => ({
+                  ...prev,
+                  groups: {
+                    ...prev.groups,
+                    conditionInput: value as 'candidates' | 'batches',
+                  },
+                }));
+              }}
+              options={[
+                { label: 'Filtered candidates', value: 'candidates' },
+                { label: 'Group batches (legacy)', value: 'batches' },
+              ]}
+              help={
+                userData.groups?.conditionInput === 'batches'
+                  ? 'Count each filtered batch before removing duplicates or applying stream expressions. Repeated results can stop a fallback early.'
+                  : 'Use your deduplication rules and required and excluded stream expressions before checking conditions. Final playback checks and result limits can still reduce the list.'
+              }
+            />
+          ) : (
             <Select
               label="When a Condition Fails"
               value={userData.groups?.onConditionFailure ?? 'stop'}
@@ -270,6 +398,52 @@ export function AddonFetchingBehaviorCard() {
           )}
 
           <GroupList />
+          {sequential && (
+            <p className="text-sm">
+              {!prefetch && (
+                <>
+                  In the AIOStreams web app, <strong>Search next group</strong>{' '}
+                  runs one more eligible group even if its condition
+                  failed.{' '}
+                </>
+              )}
+              <strong>Search again</strong> restarts the search.
+            </p>
+          )}
+          <details className="text-sm text-gray-300">
+            <summary className="cursor-pointer">
+              Conditions, timing and troubleshooting
+            </summary>
+            <div className="mt-2 space-y-2 break-words">
+              <p>
+                <code>count(totalStreams) &lt; 4</code> checks for fewer than
+                four results so far. Use <code>previousStreams</code> for the
+                last group alone. Each condition must return true or false.
+              </p>
+              <p>
+                <code>previousGroupTimeTaken</code> and{' '}
+                <code>totalTimeTaken</code> measure milliseconds. Conditions run
+                between groups and cannot interrupt a slow addon. Set its
+                timeout in the addon editor.
+              </p>
+              {sequential && (
+                <p>
+                  Open <strong>Group details</strong> in the web app’s stream
+                  picker to see addon names, status, elapsed time and batch
+                  counts. These counts can include duplicates removed from the
+                  candidate list.
+                </p>
+              )}
+              <a
+                href="https://aiostreams.org/guides/groups"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[--brand] hover:underline"
+              >
+                Group condition examples
+              </a>
+            </div>
+          </details>
         </>
       )}
 

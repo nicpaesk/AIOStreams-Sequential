@@ -10,6 +10,11 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import type { JellyfinClient } from './client';
+import {
+  readSearch,
+  SEARCH_STREAM,
+  type SearchSnapshot,
+} from './search-stream';
 import { useSession } from './session';
 import { useFeature, useServerInfo } from './server-info';
 import { settings, useSetting } from '@/lib/settings';
@@ -158,6 +163,8 @@ const FILTERS: Record<ItemFilter, string> = {
 
 export interface ItemPagesOptions {
   pageSize?: number;
+  /** Discard a collection walk when its filter or part changes. */
+  temporary?: boolean;
   filter?: ItemFilter;
   types?: string;
   genreId?: string;
@@ -190,27 +197,31 @@ export function useItemPages(parentId: string, opts: ItemPagesOptions = {}) {
       opts.sortBy,
       opts.descending,
     ],
-    meta: { cache: 'home' },
+    ...(opts.temporary ? { gcTime: 0 } : { meta: { cache: 'home' } }),
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      client.get<BaseItemDtoQueryResult>('/Items', {
-        userId: user.Id,
-        ParentId: parentId,
-        StartIndex: pageParam,
-        Limit: pageParam ? pageSize : Math.min(pageSize, FIRST_PAGE),
-        IncludeItemTypes: opts.types,
-        GenreIds: opts.genreId,
-        Genres: opts.genre,
-        Recursive: opts.recursive,
-        Filters: opts.filter ? FILTERS[opts.filter] : undefined,
-        SortBy: opts.sortBy,
-        SortOrder: opts.sortBy
-          ? opts.descending
-            ? 'Descending'
-            : 'Ascending'
-          : undefined,
-        EnableTotalRecordCount: true,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      client.get<BaseItemDtoQueryResult>(
+        '/Items',
+        {
+          userId: user.Id,
+          ParentId: parentId,
+          StartIndex: pageParam,
+          Limit: pageParam ? pageSize : Math.min(pageSize, FIRST_PAGE),
+          IncludeItemTypes: opts.types,
+          GenreIds: opts.genreId,
+          Genres: opts.genre,
+          Recursive: opts.recursive,
+          Filters: opts.filter ? FILTERS[opts.filter] : undefined,
+          SortBy: opts.sortBy,
+          SortOrder: opts.sortBy
+            ? opts.descending
+              ? 'Descending'
+              : 'Ascending'
+            : undefined,
+          EnableTotalRecordCount: true,
+        },
+        signal
+      ),
     getNextPageParam: (last, pages) => {
       const loaded = pages.reduce((n, p) => n + (p.Items?.length ?? 0), 0);
       return last.Items?.length && loaded < (last.TotalRecordCount ?? 0)
@@ -358,23 +369,47 @@ export function defaultGenre(
   );
 }
 
+export const SEARCH_LIMIT = 48;
+
 export function useSearch(
   term: string,
   types = 'Movie,Series',
-  enabled = true
+  enabled = true,
+  limit = SEARCH_LIMIT,
+  progressive = false
 ) {
   const { client, user } = useSession();
   return useQuery({
-    queryKey: [...useKey(), 'search', types, term],
+    queryKey: [...useKey(), 'search', types, term, limit],
     meta: { cache: 'search' },
-    queryFn: () =>
-      client.get<BaseItemDtoQueryResult>('/Items', {
+    queryFn: ({ client: cache, signal, queryKey }) => {
+      const query = {
         userId: user.Id,
         SearchTerm: term,
         Recursive: true,
         IncludeItemTypes: types,
-        Limit: 48,
-      }),
+        Limit: limit,
+      };
+      if (!progressive || typeof ReadableStream === 'undefined')
+        return client.get<BaseItemDtoQueryResult>('/Items', query, signal);
+
+      return client.request<SearchSnapshot>('GET', '/Items', {
+        query,
+        signal,
+        // eslint-disable-next-line lingui/no-unlocalized-strings -- HTTP content negotiation
+        accept: `${SEARCH_STREAM}, application/json`,
+        read: (response) =>
+          readSearch(response, (snapshot) => {
+            if (signal.aborted) return;
+            // A saved, complete page stays visible during a background refresh.
+            // Partials are immediately stale if this request is interrupted. Only
+            // the final page returned by queryFn reaches the offline persister.
+            const previous = cache.getQueryData<SearchSnapshot>(queryKey);
+            if (!previous || previous.Done === false)
+              cache.setQueryData(queryKey, snapshot, { updatedAt: 1 });
+          }),
+      });
+    },
     enabled: enabled && term.length >= 2,
     placeholderData: keepPreviousData,
   });
@@ -388,13 +423,17 @@ export function useSearchSuggestions(
   const { client, user } = useSession();
   return useQuery({
     queryKey: [...useKey(), 'search-suggestions', term, limit],
-    queryFn: () =>
-      client.get<SearchHintResult>('/Search/Hints', {
-        userId: user.Id,
-        SearchTerm: term,
-        IncludeItemTypes: 'Movie,Series',
-        Limit: limit,
-      }),
+    queryFn: ({ signal }) =>
+      client.get<SearchHintResult>(
+        '/Search/Hints',
+        {
+          userId: user.Id,
+          SearchTerm: term,
+          IncludeItemTypes: 'Movie,Series',
+          Limit: limit,
+        },
+        signal
+      ),
     enabled: enabled && term.length >= 2,
     staleTime: 5 * 60_000,
     placeholderData: keepPreviousData,

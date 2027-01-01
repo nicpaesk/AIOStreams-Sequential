@@ -147,14 +147,15 @@ When you have [variants](#variants) or [profiles](#profiles), each addon (and ea
 
 #### Addon Fetching Strategy
 
-_Advanced. Shown once you have addons._
+_Advanced mode shows this once you have addons. Simple mode also shows an active Groups or Dynamic strategy._
 
 **Default** asks every addon at once and waits for all of them, up to each one's timeout.
 
-<a id="groups"></a>**Groups** split addons into groups with conditions, so later groups are only used when earlier ones didn't find enough. Addons in no group join group 1, which always runs. Your instance caps the number of groups (`MAX_GROUPS`, 20 by default). The [Groups guide](/guides/groups) covers conditions in full.
+<a id="groups"></a>Use **Groups** to decide when to use backup addons. Unassigned addons join Group 1. Groups with no eligible addons are skipped. Your instance caps the number of groups (`MAX_GROUPS`, 20 by default). The [Groups guide](/guides/groups) covers conditions in full.
 
 - **Parallel** (the default) asks every group at once, then checks each later group's condition in order. When a condition is false, **Stop** drops that group and every later one, **Skip** drops only that group, and **Include finished** keeps every later group that has already answered.
-- **Sequential** only asks a group when its condition passes on the results so far, and stops at the first false condition. Slower, but it doesn't query addons you didn't need.
+- **Sequential** waits for each applicable group, then checks the next condition against filtered, unique candidates by default. Choose **Group batches (legacy)** to count the original batches. In the app, **Search next group** extends a stopped search by one applicable group without changing the saved strategy.
+- **[Prefetch groups in the app](/guides/groups#prefetch-groups-in-the-app)** is off by default. Under **Sequential**, enable it to start all eligible groups together in the AIOStreams app’s version picker. The picker initially shows only the first eligible group. **Show more** reveals one more in order, even after an empty result. This can increase addon traffic even if you never reveal the other groups. Other clients and background searches still use the Sequential conditions.
 - `totalTimeTaken` in a condition is the sum of the groups' times in Sequential, and the longest in Parallel.
 
 <a id="dynamic"></a>**Dynamic** treats each addon as its own group and checks your exit condition every time an addon answers, against the filtered, deduplicated results so far. When the condition passes, AIOStreams stops waiting. A condition using `totalTimeTaken` is also checked on a timer. Dynamic wins if Groups is also on. It costs a filter and duplicate pass per addon.

@@ -10,6 +10,7 @@ import {
   DEFAULT_FAILOVER_PARALLEL,
 } from '../../../core/src/utils/constants';
 import { migrateProfiles } from '../../../core/src/utils/profiles';
+import { pruneGroupAssignments } from '../../../core/src/utils/group-config';
 import { renameLegacyServiceIds } from '../../../core/src/utils/service-ids';
 import { useStatus } from './status';
 import { computeUserDataDiff } from '../utils/diff/userData';
@@ -185,10 +186,10 @@ export function applyMigrations(config: any): UserData {
     );
   }
 
-  if (config.groups?.groupings) {
+  if (Array.isArray(config.groups?.groupings)) {
     config.groups.groupings = config.groups.groupings.map((group: any) => ({
       ...group,
-      condition: migrateAnimeQueryTypeInExpression(group.condition),
+      condition: migrateAnimeQueryTypeInExpression(group?.condition) ?? '',
     }));
   }
 
@@ -354,7 +355,10 @@ export function applyMigrations(config: any): UserData {
   return config;
 }
 
-export function removeInvalidPresetReferences(config: UserData) {
+export function removeInvalidPresetReferences(
+  config: UserData,
+  removed?: Set<string>
+) {
   // remove references to non-existent presets in options:
   const existingPresetIds = config.presets?.map((preset) => preset.instanceId);
   if (config.proxy) {
@@ -384,14 +388,12 @@ export function removeInvalidPresetReferences(config: UserData) {
         existingPresetIds?.includes(addon)
       );
   }
-  if (config.groups?.groupings) {
-    config.groups.groupings = config.groups.groupings.map((group) => ({
-      ...group,
-      addons: group.addons?.filter((addon) =>
-        existingPresetIds?.includes(addon)
-      ),
-    }));
-  }
+  // A child only sees its own presets. Retain references to inherited addons.
+  pruneGroupAssignments(config, (id) =>
+    config.parentConfig?.uuid
+      ? !removed?.has(id)
+      : existingPresetIds.includes(id)
+  );
   if (config.serviceWrap?.presets) {
     config.serviceWrap.presets = config.serviceWrap.presets.filter((preset) =>
       existingPresetIds?.includes(preset)

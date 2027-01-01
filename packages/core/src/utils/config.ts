@@ -47,6 +47,11 @@ import {
 import { createLogger } from '../logging/logger.js';
 import { TVDBMetadata } from '../metadata/tvdb.js';
 import { FIELD_META } from './fieldMeta.js';
+import {
+  fetchingStrategy,
+  groupConfigIssues,
+  pruneGroupAssignments,
+} from './group-config.js';
 import { config as appConfig } from '../config/index.js';
 
 const logger = createLogger('core');
@@ -148,6 +153,21 @@ export async function validateConfig(
   }
 
   assertConfigAccessKey(config);
+
+  // Reject ambiguous imports on save. Previously saved configurations may
+  // contain duplicate or stale references, so repair them on the read path.
+  if (
+    options?.skipErrorsFromAddonsOrProxies &&
+    fetchingStrategy(config) === 'groups'
+  ) {
+    const ids = new Set(config.presets.map((preset) => preset.instanceId));
+    pruneGroupAssignments(config, (id) => ids.has(id));
+    if (!config.groups?.groupings?.length) {
+      config.groups = { ...config.groups, enabled: false };
+    }
+  }
+  const [issue] = groupConfigIssues(config);
+  if (issue) throw new Error(`Group ${issue.index + 1}: ${issue.message}`);
 
   validateSyncedRegexUrls(config, options?.skipErrorsFromAddonsOrProxies);
   validateSyncedSelUrls(config, options?.skipErrorsFromAddonsOrProxies);
@@ -353,22 +373,40 @@ export async function validateConfig(
   if (!options?.skipVariantValidation) {
     validateVariants(config, (patched) => {
       const parsed = UserDataSchema.safeParse(patched);
-      return {
-        success: parsed.success,
-        error: parsed.success ? undefined : parsed.error.issues[0]?.message,
-      };
+      if (!parsed.success)
+        return { success: false, error: parsed.error.issues[0]?.message };
+      const [issue] = groupConfigIssues(parsed.data);
+      return issue
+        ? {
+            success: false,
+            error: `Group ${issue.index + 1}: ${issue.message}`,
+          }
+        : { success: true };
     });
   }
 
+  const strategy = fetchingStrategy(config);
+  const rows = strategy === 'groups' ? config.groups?.groupings : undefined;
+  // Preserve drafts and the condition of a row dragged to the top. Neither is
+  // executed, so their references to old health checks must not block saves.
   await validateConditionalActivation(
-    config,
+    {
+      ...config,
+      groups: {
+        groupings: rows?.map((row, i) =>
+          i ? row : { ...row, condition: 'true' }
+        ),
+      },
+      dynamicAddonFetching:
+        strategy === 'dynamic' ? config.dynamicAddonFetching : undefined,
+    },
     options?.skipErrorsFromAddonsOrProxies
   );
   const healthIds = knownHealthCheckIds(config);
 
-  if (config.groups?.groupings) {
-    for (const group of config.groups.groupings) {
-      await validateGroup(group, healthIds);
+  if (!options?.skipErrorsFromAddonsOrProxies) {
+    for (const [index, group] of (rows ?? []).entries()) {
+      if (index > 0) await validateGroup(group, index, healthIds);
     }
   }
 
@@ -542,15 +580,6 @@ function removeInvalidPresetReferences(config: UserData) {
         existingPresetIds?.includes(addon)
       );
   }
-  if (config.groups?.groupings) {
-    config.groups.groupings = config.groups.groupings.map((group) => ({
-      ...group,
-      addons: group.addons?.filter((addon) =>
-        existingPresetIds?.includes(addon)
-      ),
-    }));
-  }
-
   if (config.serviceWrap?.presets) {
     config.serviceWrap.presets = config.serviceWrap.presets.filter((preset) =>
       existingPresetIds?.includes(preset)
@@ -730,10 +759,10 @@ export function applyMigrations(config: any): UserData {
     );
   }
 
-  if (config.groups?.groupings) {
+  if (Array.isArray(config.groups?.groupings)) {
     config.groups.groupings = config.groups.groupings.map((group: any) => ({
       ...group,
-      condition: migrateAnimeQueryTypeInExpression(group.condition),
+      condition: migrateAnimeQueryTypeInExpression(group?.condition),
     }));
   }
 
@@ -1266,31 +1295,12 @@ function validatePreset(preset: PresetObject) {
   }
 }
 
-async function validateGroup(group: Group, healthIds: string[] = []) {
-  if (!group) {
-    return;
-  }
-
-  // each group must have at least one addon, and we must be able to parse the condition
-  if (group.addons.length === 0) {
-    throw new Error('Every group must have at least one addon');
-  }
-
-  // we must be able to parse the condition
-  let result;
+async function validateGroup(group: Group, index: number, healthIds: string[]) {
   try {
-    result = await GroupConditionEvaluator.testEvaluate(
-      group.condition,
-      healthIds
-    );
+    await GroupConditionEvaluator.testEvaluate(group.condition, healthIds);
   } catch (error: any) {
     throw new Error(
-      `Your group condition - '${group.condition}' - is invalid: ${error.message}`
-    );
-  }
-  if (typeof result !== 'boolean') {
-    throw new Error(
-      `Your group condition - '${group.condition}' - is invalid. Expected evaluation to a boolean, instead got '${typeof result}'`
+      `Group ${index + 1} has an invalid condition: ${error.message}`
     );
   }
 }
@@ -1558,7 +1568,7 @@ const METADATA_FIELDS: (keyof UserData)[] = [
 
 // prettier-ignore
 const MISC_FIELDS: (keyof UserData)[] = [
-  'autoPlay', 'areYouStillThere', 'statistics', 'dynamicAddonFetching',
+  'autoPlay', 'areYouStillThere', 'statistics',
   'failover', 'serviceWrap', 'cacheAndPlay', 'preloadStreams',
   'precacheNextEpisode', 'precacheSelector', 'precacheSingleStream',
   'hideErrors', 'hideErrorsForResources', 'addonCategoryColors', 'catalogModifications', 'newCatalogsDisabled', 'upstreamCatalogOrder', 'mergedCatalogs',
@@ -1631,11 +1641,18 @@ export function mergeConfigs(parent: UserData, child: UserData): UserData {
   const strategies = child.parentConfig?.mergeStrategies;
   const result: UserData = { ...child };
 
-  // Presets & groups
+  // The editor treats Dynamic, Groups and Default as one choice. Inheriting
+  // Dynamic separately under Misc could launch all of a child's fallbacks.
   const presetsMerge = strategies?.presets ?? 'inherit';
+  if (
+    presetsMerge === 'inherit' ||
+    (presetsMerge === 'extend' && !child.groups && !child.dynamicAddonFetching)
+  ) {
+    result.groups = parent.groups;
+    result.dynamicAddonFetching = parent.dynamicAddonFetching;
+  }
   if (presetsMerge === 'inherit') {
     result.presets = parent.presets;
-    result.groups = parent.groups;
   } else if (presetsMerge === 'extend') {
     const merged = [...(parent.presets ?? [])];
     for (const cp of child.presets ?? []) {
@@ -1644,7 +1661,6 @@ export function mergeConfigs(parent: UserData, child: UserData): UserData {
       else merged.push(cp);
     }
     result.presets = merged;
-    result.groups = child.groups ?? parent.groups;
   }
   // 'override': keep child's presets already in result
 
@@ -1721,6 +1737,14 @@ export function mergeConfigs(parent: UserData, child: UserData): UserData {
 
   // Per-field overrides - applied last so they win over group strategies.
   const fieldOverrides = strategies?.fieldOverrides ?? {};
+  // Honour legacy per-field overrides where they cannot displace Groups.
+  if (fetchingStrategy(result) !== 'groups') {
+    const override = fieldOverrides.dynamicAddonFetching;
+    if (override === 'inherit')
+      result.dynamicAddonFetching = parent.dynamicAddonFetching;
+    if (override === 'override')
+      result.dynamicAddonFetching = child.dynamicAddonFetching;
+  }
   for (const [fieldKey, override] of Object.entries(fieldOverrides)) {
     const field = fieldKey as keyof typeof FIELD_META;
     const meta = FIELD_META[field];

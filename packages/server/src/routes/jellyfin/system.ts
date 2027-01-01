@@ -45,6 +45,8 @@ const FEATURES = {
   dropped: 1,
   /** `Refresh` in a PlaybackInfo body runs the addons again. */
   refreshVersions: 1,
+  /** A PlaybackInfo listing may offer one more Sequential group. */
+  nextGroup: 1,
   /** Every version carries the `aiostreams` object with its own `id`. */
   versions: 1,
   /** A library that needs a genre picked says so, as `aiostreams.genreRequired`. */

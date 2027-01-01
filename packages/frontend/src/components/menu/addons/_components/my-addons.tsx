@@ -359,7 +359,7 @@ export function MyAddons({
         forgetEntries(prev, presetEntries(prev, ids))
       );
       cloned.presets = cloned.presets.filter((p) => !ids.has(p.instanceId));
-      return removeInvalidPresetReferences(cloned);
+      return removeInvalidPresetReferences(cloned, ids);
     });
   };
 

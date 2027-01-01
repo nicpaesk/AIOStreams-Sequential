@@ -29,6 +29,7 @@ Standard Jellyfin clients ignore all of these, so offering them never breaks one
       "playedUpTo": 1,
       "dropped": 1,
       "refreshVersions": 1,
+      "nextGroup": 1,
       "versions": 1,
       "genreRequired": 1,
       "fillers": 1,
@@ -71,6 +72,7 @@ value is that feature's version.
 | `playedUpTo`      | [`/AIOStreams/PlayedUpTo/{id}`](#played-up-to): mark a series watched up to an episode    |
 | `dropped`         | [A disliked series is dropped](#dropped)                                                  |
 | `refreshVersions` | [`Refresh` in a `PlaybackInfo` body](#versions) runs the lookup for versions again        |
+| `nextGroup` | [`NextGroup` in a `PlaybackInfo` body](#versions) adds one more Sequential group |
 | `versions`        | [Every version carries the `aiostreams` object](#versions), with its own `id`             |
 | `genreRequired`   | [A library that needs a genre picked says so](#libraries)                                 |
 | `fillers`         | [A filler or recap episode says so](#episodes)                                            |
@@ -123,6 +125,7 @@ In the `PlaybackInfo` body:
 | --------------------------- | ---------------------------------------------------------------------------------------- |
 | `Fresh`                     | The app is listing versions: answer with a list no older than the server keeps one for   |
 | `Refresh`                   | Look versions up again even if a recent list exists (with the `refreshVersions` feature) |
+| `NextGroup`                 | Opaque step token from `AIOStreamsGroups.token`, sent with `AllVersions: true` |
 | `MediaSourceId`             | Standard. The app is playing that version: answer from the list it came from             |
 | `SkipSubtitles`             | Don't wait for subtitle addons, for the version named or else the first                  |
 | `VideoHash`                 | The named version's OpenSubtitles hash, which the app read from its file                 |
@@ -135,6 +138,30 @@ In the `PlaybackInfo` body:
 
 Other clients send none of these, so a version that only plays with its headers, as a YouTube video,
 a torrent or a usenet release, is listed only when the body says the app can play it.
+
+For Sequential searches, an authenticated version listing with `AllVersions` can
+include `AIOStreamsGroups`, even when `MediaSources` has no playable results.
+`trace` lists each group's one-based number, addon names, status, and, for completed
+groups, the batch count and elapsed milliseconds. `nextGroup` and `remaining`
+identify the next applicable group and how many are left.
+
+When `AIOStreamsGroups.prefetch` is true, the requests for all eligible groups
+started together. Display **Show more** in place of **Search next group**.
+Only the first applicable group is initially visible. Each `hidden` row can
+already be complete or still be running. Never infer readiness from the order
+of these rows. The same `NextGroup` request waits for the next group if needed,
+then returns the combined list without asking its addons a second time.
+Hidden streams, errors and private cache handles stay on the server.
+
+Offer expansion only with a live `token`. Post it as `NextGroup` to the same
+item's `PlaybackInfo` with the same playback capabilities and no `Refresh`,
+`MediaSourceId` or playback flag. Replace the list on success. A repeat of the
+most recently consumed step returns that step's list. A stale token returns
+409 and the app can offer a new search. The server keeps a private candidate
+snapshot for up to ten minutes per step (`expiresAt` in Unix milliseconds).
+Prefetched groups share a single ten-minute window from the start of the search.
+Scopes include the profile, configuration, item and episode. An eviction or
+changed plan can invalidate the token earlier. Clients must treat it as opaque.
 
 A release's files are only known once the app has read its NZB or the torrent's metadata. When it
 holds more than one video, as a season pack, and the version names none of them (a torrent's
@@ -210,6 +237,60 @@ list for other clients.
 A title no addon in the configuration has details for still opens, named by its id, with an
 `Overview` saying so, and carries `"aiostreams": { "noMeta": true }`. The app shows a page asking for
 a metadata addon in place of the title's own, with Play kept for a movie.
+
+## Progressive search
+
+For a mixed first page, the web app sends one authenticated request.
+
+```http
+GET /Items?SearchTerm=Alien&IncludeItemTypes=Movie,Series,BoxSet&Recursive=true&Limit=144
+Accept: application/x-ndjson, application/json
+```
+
+Check the response content type. Ordinary JSON is a complete page. An
+`application/x-ndjson` response contains one or more newline-delimited Jellyfin pages.
+Each page replaces the previous snapshot and adds a boolean `Done` field. Only a
+final page with `Done: true` and a clean end of the stream completes the search.
+Disable proxy buffering for this content type. Ordinary JSON clients, stock
+Jellyfin and requests with a nonzero start index keep their existing behavior.
+
+The server reads each searchable catalog once. Addons advertising
+`progressiveSearch: true` on a catalog can answer the same Accept header with one
+provisional `{"metas":[],"done":false}` line and a final `{"metas":[],"done":true}`
+line. Each line contains a complete catalog page. Normal JSON catalogs can also
+appear as soon as they finish. Refresh the installed manifest after an addon upgrade.
+
+AI recommendations share the existing movie and series results. The server
+recognizes `searchRole: "ai"` on a catalog, the AI Search preset and the older
+`gemini.search` catalog ID. Enabling progressive delivery does not enable AI.
+Direct IMDb and TMDB IDs skip AI. The server recognizes request phrases in
+the query itself, regardless of the interface or metadata language. It streams
+ordinary results immediately and waits for title catalogs to finish before
+giving AI an earlier position. Repeated entries with the same type and ID
+share one slot, using the original catalog metadata.
+
+| Confidence in a request for recommendations | Example | Ordering |
+| --- | --- | --- |
+| Low (`ordinary`) | “Le Fabuleux Destin d’Amélie Poulain” | Keep the original ranking and append suggestions. |
+| Medium (`ambiguous`) | “films de science-fiction” | Keep the first two titles in each row, then insert one new suggestion. Append the rest. |
+| High (`descriptive`) | “Je cherche un film comme Amélie” | Give AI up to two positions for each conventional result. |
+
+The default is ordinary. Quoted titles, years and exact or near matches to
+returned names, original titles or aliases take precedence over a request
+pattern. A spelling difference can prevent promotion. The classifier never
+changes the query or merges titles by name.
+
+Local patterns cover the languages in the AI Search preset. AI catalogs may
+also supply an optional `searchIntent` on their results, using the three labels
+above. For example, AIOMetadata checks a verbatim request phrase in the
+existing recommendation response. A hint can help with phrasing outside the
+local patterns when the query carries independent request evidence. Short
+unrecognized phrases and conflicting hints keep title ordering. Coverage varies
+by language and phrasing. No translation or extra model request is required.
+
+Once the viewer starts browsing, the app keeps the displayed rows and cards in
+place. New results can fill open slots at the end. Changing the term or profile
+starts a fresh ordering.
 
 ## Collections
 

@@ -8,6 +8,7 @@ import {
   userScopeKey,
 } from '../utils/index.js';
 import { Wrapper } from './wrapper.js';
+import type { CatalogPreview } from './catalog-stream.js';
 import { createPosterService } from '../poster/index.js';
 import { getAddonName } from '../utils/general.js';
 import { shuffled } from '../utils/shuffle.js';
@@ -121,6 +122,7 @@ export function withQualifiedCollection<T extends MetaPreview>(
             type: source.type,
             catalogId: `${owner}.${source.catalogId}`,
             genre: source.genre,
+            containsCollections: source.containsCollections,
             name: source.name,
           },
         ]
@@ -135,7 +137,8 @@ export async function fetchRawCatalogItems(
   addonInstanceId: string,
   catalogId: string,
   type: string,
-  parsedExtras?: ExtrasParser
+  parsedExtras?: ExtrasParser,
+  preview?: CatalogPreview
 ): Promise<{
   success: boolean;
   items: MetaPreview[];
@@ -195,10 +198,13 @@ export async function fetchRawCatalogItems(
 
   try {
     const start = Date.now();
+    const qualify = (items: MetaPreview[]) =>
+      items.map((item) => withQualifiedCollection(ctx, addonInstanceId, item));
     const catalog = await new Wrapper(addon).getCatalog(
       actualType,
       catalogId,
-      extrasString
+      extrasString,
+      preview && ((items) => preview(qualify(items)))
     );
     logger.debug(
       {
@@ -211,9 +217,7 @@ export async function fetchRawCatalogItems(
     );
     return {
       success: true,
-      items: catalog.map((item) =>
-        withQualifiedCollection(ctx, addonInstanceId, item)
-      ),
+      items: qualify(catalog),
     };
   } catch (error) {
     return {
@@ -811,7 +815,8 @@ export async function getCatalog(
   ctx: AIOStreamsContext,
   type: string,
   id: string,
-  extras?: string
+  extras?: string,
+  preview?: CatalogPreview
 ): Promise<AIOStreamsResponse<MetaPreview[]>> {
   logger.debug({ type, id, extras }, 'handling catalog request');
 
@@ -829,7 +834,12 @@ export async function getCatalog(
     addonInstanceId,
     actualCatalogId,
     type,
-    parsedExtras
+    parsedExtras,
+    preview &&
+      (async (items) =>
+        preview(
+          await applyCatalogModifications(ctx, items, id, type, parsedExtras)
+        ))
   );
 
   if (!result.success) {

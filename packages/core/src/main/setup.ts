@@ -544,6 +544,7 @@ export function buildResources(ctx: SetupContext): void {
       ctx.finalCatalogs.push(
         ...manifest.catalogs.map((catalog) => ({
           ...catalog,
+          ...(addon.preset.type === 'ai-search' && { searchRole: 'ai' }),
           id: `${addon.instanceId}.${catalog.id}`,
         }))
       );

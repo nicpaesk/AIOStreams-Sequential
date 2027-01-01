@@ -1,6 +1,7 @@
 import type { ParsedFile } from '../db/schemas.js';
 import type { TitleMetadata } from '../debrid/base.js';
 import type { MediaInfoIdentity } from '../media-info/lookup.js';
+import type { GroupTrace } from '../streams/fetcher.js';
 
 /**
  * What a Jellyfin item id stands for. `t` is always the Stremio type used
@@ -123,7 +124,20 @@ export interface PlaySupport {
   usenet?: boolean;
 }
 
+/** Only this summary is sent to the picker. Candidates stay on the server. */
+export interface PlaybackGroups {
+  prefetch?: boolean;
+  trace: GroupTrace[];
+  nextGroup?: number;
+  remaining: number;
+  token?: string;
+  expiresAt?: number;
+}
+
 export interface PlaybackMemo {
+  groups?: PlaybackGroups;
+  /** Digest of the most recently applied step, for an idempotent retry. */
+  lastGroupStep?: string;
   uuid: string;
   encryptedPassword: string;
   itemId: string;

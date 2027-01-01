@@ -23,6 +23,9 @@ import {
   requestTitleMetadata,
   labelFrom,
   isMemoFresh,
+  getSimpleTextHash,
+  StaleGroupError,
+  type SequentialSnapshot,
   resolveByItem,
   sourceIdentities,
   sourceRecordFrom,
@@ -37,6 +40,13 @@ import {
   type SubtitleTrack,
 } from '@aiostreams/core';
 import type { JellyfinRequestContext } from './context.js';
+import {
+  discardGroupSearch,
+  keepGroupSearch,
+  prefetchGroups,
+  resumeGroupSearch,
+  sequentialEnabled,
+} from './groups.js';
 
 const logger = createLogger('jellyfin');
 
@@ -198,40 +208,89 @@ export async function resolvePlayback(
   ctx: JellyfinRequestContext,
   d: ContentDescriptor,
   /* `all` keeps the versions past the version limit too, for a while. */
-  opts: { force?: boolean; all?: boolean } = {}
+  opts: {
+    force?: boolean;
+    all?: boolean;
+    nextGroup?: string;
+    refresh?: boolean;
+    prefetch?: boolean;
+  } = {}
 ): Promise<PlaybackMemo | null> {
   const itemId = encodeItemId(d);
   const scope = ctx.scope();
-  if (!opts.force) {
-    // An empty result is cached too, so a title with nothing available is not
-    // re-resolved on every open; the TTL is what retries it.
-    const existing = await resolveByItem(ctx.uuid, scope, itemId);
-    if (existing && isMemoFresh(existing)) return existing;
-  }
+  const sequential = sequentialEnabled(ctx.userData);
+  const step = opts.nextGroup;
+  if (step && !sequential) throw new StaleGroupError();
+  const before = await resolveByItem(ctx.uuid, scope, itemId);
+  if (!step && !opts.force && before && isMemoFresh(before)) return before;
 
+  // Serialize all advances and refreshes against the same profile/item.
+  // Read the current step *inside* the lock to make retries idempotent.
+  const every = sequential || !!opts.all;
+  const digest = step && getSimpleTextHash(step);
   let ran = false;
   let resolved: PlaybackMemo | null = null;
   const run = async () => {
     ran = true;
-    resolved = await resolveUncached(ctx, d, itemId, scope, !!opts.all);
+    const current = sequential
+      ? await resolveByItem(ctx.uuid, scope, itemId)
+      : before;
+    if (step && current && current.lastGroupStep === digest) {
+      if ((current.groups?.expiresAt ?? 0) <= Date.now())
+        throw new StaleGroupError();
+      resolved = current;
+      return true;
+    }
+    const previous = step
+      ? await resumeGroupSearch(current, scope, step)
+      : undefined;
+    resolved = await resolveUncached(
+      ctx,
+      d,
+      itemId,
+      scope,
+      every,
+      previous,
+      step,
+      opts.refresh,
+      opts.prefetch
+    );
+    if (resolved && current?.groups)
+      await discardGroupSearch(current, scope, previous);
     return true;
   };
-  const wait = appConfig.userLimits.timeouts.maxTimeout + 10_000;
+  const perGroup = appConfig.userLimits.timeouts.maxTimeout;
+  // Include all sequential waits and a processing allowance. A waiter must
+  // never race the owner by independently resolving after a timeout.
+  const groups =
+    sequential && !step && !opts.prefetch
+      ? (ctx.userData.groups?.groupings?.length ?? 1)
+      : 1;
+  const wait = perGroup * groups + 30_000;
   try {
-    // Apart, so a run that keeps every version is never handed one cut short.
     const { cached } = await DistributedLock.getInstance().withLock(
-      `jellyfin-resolve:${ctx.uuid}|${scope}|${itemId}${opts.all ? '|all' : ''}`,
+      `jellyfin-resolve:${ctx.uuid}|${scope}|${itemId}${every ? '|all' : ''}`,
       run,
-      { type: requestLockType(), timeout: wait, ttl: wait }
+      {
+        type: requestLockType(),
+        timeout: wait,
+        ttl: perGroup + 10_000,
+        renewWhileRunning: true,
+        retainResult: () => false,
+      }
     );
     if (!cached) return resolved;
   } catch (error) {
-    if (ran) throw error;
-    // The shared run failed or never reported back, so try it here.
-    return resolveUncached(ctx, d, itemId, scope, !!opts.all);
+    if (ran || error instanceof StaleGroupError) throw error;
+    // The owner may have published between Redis acquisition and subscribe.
+    const latest = await resolveByItem(ctx.uuid, scope, itemId);
+    if (!latest || latest.psid === before?.psid) throw error;
+    if (step && latest.lastGroupStep !== digest) throw new StaleGroupError();
+    return latest;
   }
-  // The memo, not the lock, carries the result, so it is never published.
-  return (await resolveByItem(ctx.uuid, scope, itemId)) ?? null;
+  const latest = await resolveByItem(ctx.uuid, scope, itemId);
+  if (step && latest?.lastGroupStep !== digest) throw new StaleGroupError();
+  return latest ?? null;
 }
 
 /**
@@ -260,9 +319,14 @@ async function resolveUncached(
   d: ContentDescriptor,
   itemId: string,
   scope: string,
-  everyVersion: boolean
+  everyVersion: boolean,
+  previous?: SequentialSnapshot,
+  step?: string,
+  refresh = false,
+  prefetch = false
 ): Promise<PlaybackMemo | null> {
   const target = await playTargetFor(ctx, d);
+  if (!target && step) throw new StaleGroupError();
   if (!target) return null;
 
   const engine = await ctx.engine();
@@ -280,9 +344,21 @@ async function resolveUncached(
       : stream;
   const inline = (target.streams ?? []) as ParsedStream[];
   const ownPlayable = inline.filter((s) => isPlayable(s, FULL_SUPPORT));
+  if (step && ownPlayable.length) throw new StaleGroupError();
+  let snapshot: SequentialSnapshot | undefined;
   const streamsRes = ownPlayable.length
     ? undefined
-    : await engine.getStreams(target.videoId, target.type);
+    : await engine.getStreams(target.videoId, target.type, false, {
+        previous,
+        refresh,
+        prefetch: prefetch ? prefetchGroups() : undefined,
+        capture: sequentialEnabled(ctx.userData)
+          ? (state) => {
+              snapshot = state;
+            }
+          : undefined,
+      });
+  if (step && !snapshot) throw new StaleGroupError();
   const all = (
     ownPlayable.length ? inline : (streamsRes?.data?.streams ?? [])
   ) as ParsedStream[];
@@ -315,7 +391,10 @@ async function resolveUncached(
     .filter((s) => !kept.has(s));
   // After `top`, so its ids are the same whether or not the rest is listed.
   const listed = everyVersion ? [...top, ...rest] : top;
-  const identities = sourceIdentities(itemId, listed);
+  const identities = sourceIdentities(
+    snapshot ? `${scope}|${itemId}` : itemId,
+    listed
+  );
 
   const errors = showErrors(ctx) ? (streamsRes?.errors ?? []) : [];
   const statistics = (streamsRes?.data?.statistics ?? []).filter(
@@ -424,6 +503,7 @@ async function resolveUncached(
     runtimeMs: target.runtimeMs,
     createdAt: Date.now(),
   };
+  if (snapshot) await keepGroupSearch(memo, scope, snapshot, step);
   keepEnrichedSubtitles(memo, await resolveByItem(ctx.uuid, scope, itemId));
   if (moreSources.length) await writeMoreSources(memo.psid, moreSources);
   await writePlaybackMemo(memo, scope, ctx.profile.id || undefined);
@@ -443,6 +523,19 @@ async function resolveUncached(
     );
   }
   return memo;
+}
+
+/** Slow subtitle/probe results for an earlier list must not undo an advance. */
+export async function savePlaybackUpdate(
+  ctx: JellyfinRequestContext,
+  memo: PlaybackMemo
+) {
+  const scope = ctx.scope();
+  if (memo.groups) {
+    const current = await resolveByItem(ctx.uuid, scope, memo.itemId);
+    if (current?.psid !== memo.psid) return;
+  }
+  await writePlaybackMemo(memo, scope, ctx.profile.id || undefined);
 }
 
 function fileExtrasFor(record: MediaSourceRecord): string {
@@ -506,7 +599,7 @@ export async function enrichSourceSubtitles(
     { itemId: memo.itemId, msid: record.msid, added },
     'file-matched subtitles merged'
   );
-  await writePlaybackMemo(memo, ctx.scope(), ctx.profile.id || undefined);
+  await savePlaybackUpdate(ctx, memo);
 }
 
 export async function applyProbedMediaInfo(
@@ -532,7 +625,7 @@ export async function applyProbedMediaInfo(
     { itemId: memo.itemId, msid: record.msid },
     'stored media info applied on play'
   );
-  await writePlaybackMemo(memo, ctx.scope(), ctx.profile.id || undefined);
+  await savePlaybackUpdate(ctx, memo);
 }
 
 export function resolveMarkerId(

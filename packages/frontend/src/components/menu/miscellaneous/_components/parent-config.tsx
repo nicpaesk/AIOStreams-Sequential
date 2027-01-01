@@ -41,7 +41,8 @@ const SECTION_LABELS: Record<string, string> = {
 };
 
 const SECTION_DESCRIPTIONS: Record<string, string> = {
-  presets: 'Addon presets and groupings.',
+  presets:
+    'Addons and their fetching strategy. Extend uses your strategy if configured, otherwise the parent’s. Define health checks used in inherited conditions here too.',
   services:
     'Debrid and download service credentials. Use "Extend" to add or override individual services while keeping the rest from the parent.',
   filters: 'All include, exclude, require and prefer filters.',
@@ -319,8 +320,7 @@ function FieldOverridesModal({
             visibleFields.map((field) => {
               const meta = FIELD_META[field]!;
               const activeOverride = fieldOverrides[field as string] as
-                | MergeStrategy
-                | undefined;
+                MergeStrategy | undefined;
               const groupStrategy = getGroupStrategyForField(field, strategies);
 
               return (
@@ -600,8 +600,7 @@ export function ParentConfig() {
                     const field = fieldStr as keyof typeof FIELD_META;
                     const meta = FIELD_META[field]!;
                     const activeOverride = fieldOverrides[field] as
-                      | MergeStrategy
-                      | undefined;
+                      MergeStrategy | undefined;
                     const groupStrategy = getGroupStrategyForField(
                       field,
                       strategies

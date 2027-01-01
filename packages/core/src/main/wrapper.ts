@@ -54,6 +54,7 @@ import {
   type AnalyticsErrorStage,
 } from '../analytics/index.js';
 import { z } from 'zod';
+import { readCatalogStream, type CatalogPreview } from './catalog-stream.js';
 
 const logger = createLogger('wrappers');
 
@@ -359,7 +360,11 @@ export class Wrapper {
     return manifestCache.getOrRevalidate(cacheKey, fetchNow, refresh, ttl);
   }
 
-  async getStreams(type: string, id: string): Promise<ParsedStream[]> {
+  async getStreams(
+    type: string,
+    id: string,
+    refresh = false
+  ): Promise<ParsedStream[]> {
     const validator = (data: any): Stream[] => {
       return this.validateArray(data.streams, StreamSchema, 'streams');
     };
@@ -390,7 +395,9 @@ export class Wrapper {
         id,
         headers: this.addon.headers,
         options: this.addon.preset.options,
-      })
+      }),
+      undefined,
+      refresh
     );
     const start = Date.now();
     const parser = new (this.preset.getParser())(this.addon);
@@ -433,7 +440,8 @@ export class Wrapper {
   async getCatalog(
     type: string,
     id: string,
-    extras?: string
+    extras?: string,
+    preview?: CatalogPreview
   ): Promise<MetaPreview[]> {
     const validator = (data: any): MetaPreview[] => {
       // A guide catalog asked for a date answers with whole metas, programmes included.
@@ -463,7 +471,8 @@ export class Wrapper {
         options: this.addon.preset.options,
         headers: this.addon.headers,
         extras,
-      })
+      }),
+      preview
     );
   }
 
@@ -690,9 +699,9 @@ export class Wrapper {
 
     let cached = null;
 
-    if (cacher) {
+    if (cacher && !bypassCache) {
       cached = await cacher.get(cacheKey);
-      if (cached && !bypassCache) {
+      if (cached) {
         logger.debug(
           { addon: this.getAddonName(this.addon), resource: resourceName },
           'returning cached resource'
@@ -702,9 +711,10 @@ export class Wrapper {
     }
 
     const controller = new AbortController();
+    let doCache = true;
     const processRequest = async () => {
       const result = await requestFn(controller.signal);
-      const doCache = shouldCache ? shouldCache(result) : true;
+      doCache = shouldCache ? shouldCache(result) : true;
       // bypass cache only skips retrieving from cache, it still caches the result
       if (cacher && doCache) {
         await cacher.set(cacheKey, result, cacheTtl);
@@ -721,6 +731,12 @@ export class Wrapper {
         timeout,
         ttl: maxRequestDuration + 1000,
         type: requestLockType(),
+        retainResult:
+          resourceName === 'stream'
+            ? () => false
+            : resourceName === 'catalog'
+              ? () => doCache
+              : undefined,
       })
       .then(({ result }) => result);
 
@@ -773,7 +789,9 @@ export class Wrapper {
     validator: (data: unknown) => T,
     cacher: Cache<string, T> | undefined,
     cacheTtl: number,
-    cacheKey?: string
+    cacheKey?: string,
+    preview?: (data: T) => Promise<void>,
+    bypassCache = false
   ) {
     const { type, id, extras } = params;
     const url = this.buildResourceUrl(resource, type, id, extras);
@@ -791,22 +809,42 @@ export class Wrapper {
       'fetching resource'
     );
 
+    let cacheable = true;
     const requestFn = async (signal: AbortSignal): Promise<T> => {
       const timeout = doBackground
         ? (appConfig.resources.background.timeout ??
           appConfig.userLimits.timeouts.maxTimeout)
         : this.addon.timeout;
-      const res = await makeRequest(url, {
+      const res = await this.makeRequest(url, {
+        ...(preview && {
+          headers: {
+            ...this.addon.headers,
+            Accept: 'application/x-ndjson, application/json',
+          },
+        }),
         timeout,
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-        headers: this.addon.headers,
-        forwardIp: this.addon.ip,
       });
 
       if (!res.ok) {
         throw new Error(await failureOf(res));
       }
 
+      // An addon can return useful partial results while a provider is down.
+      // Do not hold such a page for the full configured catalog lifetime.
+      if (resource === 'catalog') {
+        cacheable = !res.headers
+          .get('cache-control')
+          ?.split(',')
+          .some((directive) => directive.trim().toLowerCase() === 'no-store');
+      }
+      if (
+        preview &&
+        res.headers.get('content-type')?.split(';')[0].trim() ===
+          'application/x-ndjson'
+      ) {
+        return readCatalogStream(res, validator, preview);
+      }
       const data: unknown = await res.json();
       return validator(data);
     };
@@ -819,9 +857,11 @@ export class Wrapper {
         resourceName: resource,
         cacher,
         cacheKey: effectiveCacheKey,
+        bypassCache,
         cacheTtl,
         shouldCache: (data: T) =>
-          resource !== 'stream' || (Array.isArray(data) && data.length > 0),
+          cacheable &&
+          (resource !== 'stream' || (Array.isArray(data) && data.length > 0)),
       });
       const count = this.resultCountOf(data);
       track({

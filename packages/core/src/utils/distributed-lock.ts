@@ -22,6 +22,11 @@ export interface LockOptions {
   ttl?: number;
   retryInterval?: number;
   type?: 'memory' | 'sql' | 'redis' | 'file';
+  /** Whether a completed memory lock may replay its answer to later requests. */
+  retainResult?: () => boolean;
+  /** Keep ownership while a multi-stage request is running. A waiter must
+   * recover a missed publication from the caller's store, never rerun it. */
+  renewWhileRunning?: boolean;
   lockDir?: string; // Required for file-based locks
 }
 
@@ -230,14 +235,29 @@ export class DistributedLock {
     };
 
     const release = async () => {
-      if ((await this.redis!.get(redisKey)) === owner) {
-        logger.debug(`Releasing redis lock for key: ${key}`);
+      if (options.renewWhileRunning) {
+        await this.redis!.eval(
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
+          { keys: [redisKey], arguments: [owner] }
+        );
+      } else if ((await this.redis!.get(redisKey)) === owner) {
         await this.redis!.del(redisKey);
       }
     };
 
     if (await acquireLock()) {
       logger.debug(`Redis lock acquired for key: ${key}`);
+      const heartbeat = options.renewWhileRunning
+        ? setInterval(
+            () => {
+              void this.redis!.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0",
+                { keys: [redisKey], arguments: [owner, String(ttl)] }
+              ).catch(() => logger.warn('could not renew request lock'));
+            },
+            Math.max(1, Math.floor(ttl / 3))
+          ).unref()
+        : undefined;
       let result: T;
       try {
         result = await fn();
@@ -249,6 +269,8 @@ export class DistributedLock {
           stringifyLockResult(errorResult)
         );
         throw e;
+      } finally {
+        clearInterval(heartbeat);
       }
       await release();
       // Serialising the result is the expensive part, and with nothing waiting it is thrown away.
@@ -265,8 +287,10 @@ export class DistributedLock {
     // Waiter logic
     return new Promise((resolve, reject) => {
       let timeoutId: NodeJS.Timeout;
+      let settled = false;
 
       const cleanup = () => {
+        settled = true;
         clearTimeout(timeoutId);
         // Only this waiter's listener: others in this process may share the channel.
         this.subRedis!.unsubscribe(doneChannel, subscriber).catch((e) =>
@@ -297,11 +321,19 @@ export class DistributedLock {
 
       this.subRedis!.subscribe(doneChannel, subscriber)
         .then(() => {
+          if (settled) return;
           timeoutId = setTimeout(onTimeout, timeout);
           // Double-check the lock's existence to handle race conditions.
           this.redis!.get(redisKey)
             .then((lockValue) => {
-              if (lockValue === null) {
+              if (!settled && lockValue === null) {
+                if (options.renewWhileRunning) {
+                  cleanup();
+                  reject(
+                    new Error('Request completed before lock subscription')
+                  );
+                  return;
+                }
                 /*
                  * The holder finished between the failed acquire and the
                  * subscription, so nothing was published to wait for. Running
@@ -361,7 +393,7 @@ export class DistributedLock {
         }>;
       } = {
         owner,
-        expiresAt: now + ttl,
+        expiresAt: options.renewWhileRunning ? Infinity : now + ttl,
         waiters: [],
       };
       this.memoryLocks.set(key, lock);
@@ -382,10 +414,13 @@ export class DistributedLock {
 
         throw e;
       } finally {
-        setTimeout(() => {
+        const release = () => {
+          if (this.memoryLocks.get(key) !== lock) return;
           logger.debug(`Releasing memory lock for key: ${key}`);
           this.memoryLocks.delete(key);
-        }, 2000);
+        };
+        if (options.retainResult?.() === false) release();
+        else setTimeout(release, 2000);
       }
 
       return { result, cached: false };

@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { Router, type Request, type Response } from 'express';
 import {
   buildContentItem,
@@ -220,8 +221,15 @@ function hasUserFilters(req: Request): boolean {
 }
 
 /** Everything `select` reads, so one filter's walk cursor is never reused for another. */
-function filterShape(req: Request, types: Set<string> | null): string {
+function filterShape(
+  req: Request,
+  types: Set<string> | null,
+  ctx: JellyfinRequestContext
+): string {
   return [
+    // The configuration scope is shared by profiles. Their filtered offsets
+    // can differ even when every raw catalog page is identical.
+    hasUserFilters(req) ? ctx.watch.profile : '',
     types ? [...types].sort().join(',') : '',
     [...excludedTypes(req)].sort().join(','),
     qlist(req, 'Filters')
@@ -482,6 +490,84 @@ router.get(
   })
 );
 
+/**
+ * A single authenticated request owns all updates. Build the first snapshot
+ * immediately, then keep just the latest while the client or enrichment lags.
+ * JSON clients and library pagination continue through handleItems.
+ */
+async function streamSearch(
+  req: Request,
+  res: Response,
+  ctx: JellyfinRequestContext,
+  term: string,
+  types: Set<string>,
+  limit: number
+) {
+  const signal = untilClosed(res);
+  const engine = await ctx.engine();
+  let next: MetaPreview[] | undefined;
+  let writing: Promise<void> | undefined;
+  let last: MetaPreview[] | undefined;
+  async function sendSnapshot(previews: MetaPreview[], done: boolean) {
+    if (signal.aborted) return;
+    const items = filterByType(await itemsFromPreviews(ctx, previews), types);
+    if (signal.aborted || (!done && !items.length)) return;
+    if (!res.headersSent) {
+      res.set({
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'private, no-store, no-transform',
+        'X-Accel-Buffering': 'no',
+      });
+    }
+    const page = items.slice(0, limit);
+    rememberListMarkers(ctx, page);
+    const frame = {
+      ...listResult(
+        page.map(stripInternal),
+        wantsTotal(req) ? items.length : page.length
+      ),
+      Done: done,
+    };
+    const line = JSON.stringify(frame) + '\n';
+    if (done) res.end(line);
+    else if (!res.write(line)) await once(res, 'drain', { signal });
+  }
+  async function drain() {
+    while (next && !signal.aborted) {
+      const current = next;
+      next = undefined;
+      // A missed preview can be recovered by the next complete snapshot.
+      await sendSnapshot(current, false).catch(() => undefined);
+    }
+    writing = undefined;
+  }
+  const previews = await searchCatalogs(
+    engine,
+    term,
+    limit,
+    searchKindsFor(types),
+    ctx.userData,
+    types,
+    {
+      signal,
+      update(items) {
+        if (
+          last &&
+          last.length === items.length &&
+          last.every((m, i) => m === items[i])
+        )
+          return;
+        last = next = items;
+        writing ??= drain();
+      },
+    }
+  );
+  // A final result supersedes queued frames but cannot overtake the in-flight write.
+  next = undefined;
+  await writing;
+  await sendSnapshot(previews, true);
+}
+
 async function handleItems(
   req: Request,
   res: Response,
@@ -612,7 +698,7 @@ async function handleItems(
           startIndex,
           limit,
           exactTotal: isKodi(ctx) && wantsTotal(req),
-          cursorKey: `${ctx.scope()}|${filterShape(req, types)}|${canonicalDescriptor(pd)}`,
+          cursorKey: `${ctx.scope()}|${filterShape(req, types, ctx)}|${canonicalDescriptor(pd)}`,
           select: pageFilter(req, ctx, types, { parentId }),
           kinds: searchKindsFor(types),
           collectionsOnly: isBoxsetOnly(types),
@@ -785,7 +871,8 @@ async function handleItems(
         searchTerm,
         startIndex + limit,
         kinds,
-        ctx.userData
+        ctx.userData,
+        types
       );
       const items = filterByType(await itemsFromPreviews(ctx, previews), types);
       send(
@@ -803,7 +890,7 @@ async function handleItems(
       genre: genreFromId,
       search: searchTerm,
       exactTotal: isKodi(ctx) && wantsTotal(req),
-      cursorKey: `${ctx.scope()}|${filterShape(req, types)}`,
+      cursorKey: `${ctx.scope()}|${filterShape(req, types, ctx)}`,
       select: pageFilter(req, ctx, types, { parentId, catalog }),
       signal: untilClosed(res),
     });
@@ -816,13 +903,29 @@ async function handleItems(
   }
 
   if (searchTerm) {
+    res.vary('Accept');
+    if (
+      !startIndex &&
+      types?.size === 3 &&
+      types.has('movie') &&
+      types.has('series') &&
+      types.has('boxset') &&
+      req
+        .get('Accept')
+        ?.split(',')
+        .some((t) => t.trim().toLowerCase() === 'application/x-ndjson')
+    ) {
+      await streamSearch(req, res, ctx, searchTerm, types, limit);
+      return;
+    }
     const [previews, people, channels] = await Promise.all([
       searchCatalogs(
         engine,
         searchTerm,
         startIndex + limit,
         searchKindsFor(types),
-        ctx.userData
+        ctx.userData,
+        types
       ),
       types?.has('person')
         ? personResults(ctx, searchTerm, startIndex + limit)
@@ -1691,7 +1794,9 @@ async function hintItems(
       term,
       limit,
       kinds,
-      ctx.userData
+      ctx.userData,
+      types,
+      'hints'
     );
     return itemsFromPreviews(ctx, previews);
   }

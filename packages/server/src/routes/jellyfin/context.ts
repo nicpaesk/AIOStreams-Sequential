@@ -43,6 +43,7 @@ import {
 import { loadConfig, type LoadedConfig } from '../../utils/loaded-config.js';
 import { buildVariantRequestContext } from '../../utils/variant-context.js';
 import { attemptLimiter } from '../../middlewares/ratelimit.js';
+import { sequentialEnabled } from './groups.js';
 
 const logger = createLogger('jellyfin');
 
@@ -480,6 +481,13 @@ async function buildContext(
     return (ownerEngine ??= configFor(ownerVariants).then(engineOf));
   };
   const userId = profileUserId(uuid, profile.id);
+  // Keep the app's manually revealed list separate from automatic lookups by
+  // stock clients. Named versions and play-state updates use the same scope.
+  const groupScope =
+    finalUserData.groups?.prefetch &&
+    (bodyOf(req).AllVersions === true || req.get('X-AIOStreams-Client'))
+      ? userId + '|picker'
+      : userId;
   const watch = watchScopeOf(uuid, profile);
   return {
     uuid,
@@ -513,7 +521,14 @@ async function buildContext(
     metas: new Map(),
     views: getViews,
     leafEvidence: getLeafEvidence,
-    scope: () => (scope ??= memoScope(finalUserData, loaded.version)),
+    // One profile advancing a search must not replace another profile's list.
+    scope: () =>
+      (scope ??= memoScope(
+        finalUserData,
+        sequentialEnabled(finalUserData)
+          ? `${loaded.version}|${groupScope}`
+          : loaded.version
+      )),
   };
 }
 

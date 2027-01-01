@@ -168,11 +168,14 @@ export class JellyfinClient {
       keepalive?: boolean;
       purpose?: Purpose;
       signal?: AbortSignal;
+      accept?: string;
+      read?: (response: Response) => Promise<T>;
     } = {}
   ): Promise<T> {
     const headers: Record<string, string> = {
       Authorization: this.authorization,
     };
+    if (init.accept) headers.Accept = init.accept;
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
     if (hinted.has(this.base))
       Object.assign(headers, hints(this.deviceName, init.purpose));
@@ -208,6 +211,7 @@ export class JellyfinClient {
         Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined
       );
     }
+    if (init.read) return init.read(res);
     const text = await res.text();
     return (text ? JSON.parse(text) : undefined) as T;
   }

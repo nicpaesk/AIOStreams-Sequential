@@ -19,15 +19,19 @@ export function MixedGrid({
   items,
   client,
   loading,
+  landscape: fixedLandscape,
 }: {
   items: BaseItemDto[];
   client: JellyfinClient;
   loading?: boolean;
+  landscape?: boolean;
 }) {
   const height = React.useRef(0);
   const landscape =
-    items.length > 0 &&
-    items.filter((i) => cardShape(i) === 'landscape').length > items.length / 2;
+    fixedLandscape ??
+    (items.length > 0 &&
+      items.filter((i) => cardShape(i) === 'landscape').length >
+        items.length / 2);
   return (
     <CardPreviewHost>
       <CardGrid shape={landscape ? 'wide' : 'poster'}>
