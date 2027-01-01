@@ -186,6 +186,8 @@ export default defineConfig(async ({ envMode }) => {
   const tools: RsbuildConfig['tools'] = {
     swc: { jsc: { experimental: { plugins: [['@lingui/swc-plugin', {}]] } } },
     rspack: {
+      // The shared subtitle demuxers use NodeNext relative imports.
+      resolve: { extensionAlias: { '.js': ['.js', '.ts', '.tsx'] } },
       module: {
         rules: [
           {

@@ -6,6 +6,7 @@ import {
   embeddedSubtitles,
   readsOwnSubtitles,
   type EmbeddedSubtitles,
+  type EventSink,
 } from '@/lib/subtitles/embedded';
 import type { FileSubtitle } from '@/lib/subtitles/file-subtitle';
 import {
@@ -26,7 +27,14 @@ import type {
   EngineTrack,
   ServerSubtitle,
 } from './engine';
+import {
+  captionOrdinal,
+  feedFor,
+  followCaptions,
+  type CaptionFeed,
+} from './caption-feed';
 import { ownTrackLabel } from './controller';
+import { HLS, openHls } from './hls';
 import {
   canFullscreen,
   isFullscreen,
@@ -43,36 +51,6 @@ import {
 /** A cue would show `{\an8}`-style tags as text. */
 const cueText = (text: string) => text.replace(/\{\\[^}]*\}/g, '');
 
-/** HLS through a script, for a browser with no player for it, until the next file. */
-async function openHls(
-  el: HTMLVideoElement,
-  file: EngineFile,
-  current: () => boolean,
-  failed: (error: string) => void
-): Promise<{ destroy(): void } | null> {
-  const { default: Hls } = await import('hls.js/light');
-  if (!current()) return null;
-  if (!Hls.isSupported()) {
-    failed(browserCannot());
-    return null;
-  }
-  const hls = new Hls({
-    startPosition: file.source.IsInfiniteStream ? -1 : file.startMs / 1000,
-  });
-  hls.on(Hls.Events.ERROR, (_, data) => {
-    if (data.fatal)
-      failed(
-        t({
-          comment: 'Follows "Playback failed:"',
-          message: 'the stream stopped loading',
-        })
-      );
-  });
-  hls.loadSource(file.url);
-  hls.attachMedia(el);
-  return hls;
-}
-
 /** Null before the video says. */
 function bufferedAhead(el: HTMLVideoElement): number | null {
   const { buffered, currentTime } = el;
@@ -86,10 +64,8 @@ const browserCannot = () =>
   t({
     comment: 'Follows "Playback failed:"',
     message:
-      'this browser cannot play this version. Nothing is converted on the server, so try another version, an external player or the desktop app.',
+      'this browser cannot play this version. Try another version, an external player or the desktop app.',
   });
-
-const HLS = 'application/vnd.apple.mpegurl';
 
 const LINK_TYPES = new Map([
   ['m3u8', HLS],
@@ -129,7 +105,9 @@ interface FileTrack {
   id: string;
   label: string;
   track: TextTrack;
-  text: string;
+  text: string | null;
+  feed?: CaptionFeed;
+  captionOrdinal?: number;
 }
 
 function trackElement(
@@ -171,6 +149,8 @@ export function videoEngine(
     // The one shown as text goes through this track; a video's text tracks can't be removed.
     let ownText: { el: HTMLVideoElement; track: TextTrack } | null = null;
     let stopOwnText = () => {};
+    let positionCaptions: ((seek?: boolean) => void) | undefined;
+    let shared: CaptionFeed | undefined;
     let detach = () => {};
     let hls: { destroy(): void } | null = null;
     const dropHls = () => {
@@ -212,6 +192,7 @@ export function videoEngine(
         for (const cue of Array.from(track.cues ?? [])) placeCue(cue as VTTCue);
     };
     const hideOwnText = () => {
+      positionCaptions = undefined;
       stopOwnText();
       stopOwnText = () => {};
       const track = ownText?.track;
@@ -224,13 +205,13 @@ export function videoEngine(
     };
     const showOwnText = (
       el: HTMLVideoElement,
-      reading: EmbeddedSubtitles,
-      number: number
+      read: (sink: EventSink) => (() => void) | null
     ) => {
       if (ownText?.el !== el)
         ownText = { el, track: el.addTextTrack('subtitles') };
       const { track } = ownText;
-      const stop = reading.read(number, {
+      track.mode = 'hidden';
+      const stop = read({
         events(events) {
           const by = (shifted.get(track) ?? 0) / 1000;
           for (const event of events) {
@@ -265,8 +246,20 @@ export function videoEngine(
           title: t.label,
         })),
         ...ownTracks.map(ownSubtitleTrack),
-        ...files.map(({ id, label }) => ({
+        ...(shared?.id.startsWith('mkv:') &&
+        !ownTracks.some((t) => 'mkv:' + t.number === shared?.id)
+          ? [
+              {
+                id: shared.id,
+                type: 'subtitle' as const,
+                label: shared.label,
+                captionOrdinal: shared.ordinal,
+              },
+            ]
+          : []),
+        ...files.map(({ id, label, captionOrdinal }) => ({
           id,
+          captionOrdinal,
           type: 'subtitle' as const,
           label,
           external: true,
@@ -286,6 +279,38 @@ export function videoEngine(
       layer = null;
       hideOwnText();
       const el = video.current;
+      const selectedFile = files.find((f) => f.id === id);
+      const feed =
+        shared?.id === id && (!selectedFile || selectedFile.feed)
+          ? shared
+          : selectedFile?.feed;
+      if (el && feed) {
+        for (const track of textTracks()) track.mode = 'disabled';
+        showOwnText(el, (sink) => {
+          const follower = followCaptions(feed, sink.events, (reason) => {
+            sink.lost(reason);
+            // Degrade only the captions. A failed sidecar must not tear
+            // down a healthy A/V repair or restart the same feed forever.
+            if (feed === shared) shared = undefined;
+            const original = ownTracks.find((t) => 'mkv:' + t.number === id);
+            if (original && embedded) setSubtitle('mkv:' + original.number);
+            else setSubtitle(null);
+          });
+          positionCaptions = (seek) =>
+            follower.position(el.currentTime * 1000 - delayMs, seek);
+          positionCaptions();
+          el.addEventListener('seeking', seek);
+          function seek() {
+            positionCaptions?.(true);
+          }
+          return () => {
+            el.removeEventListener('seeking', seek);
+            follower.stop();
+          };
+        });
+        set({ subtitle: id });
+        return;
+      }
       const picked = drawSubtitle(
         id,
         { own: ownTracks, embedded, server: subtitles },
@@ -302,7 +327,7 @@ export function videoEngine(
       layer = picked.layer;
       const own = picked.own;
       if (!picked.drawn && el && own && embedded && own.kind !== 'pgs')
-        showOwnText(el, embedded, own.number);
+        showOwnText(el, (sink) => embedded!.read(own.number, sink));
       const shown = layer ? undefined : elements[at];
       if (shown && shown.readyState >= HTMLTrackElement.LOADED) {
         const fresh = shown.cloneNode() as HTMLTrackElement;
@@ -330,9 +355,11 @@ export function videoEngine(
       embedded?.close();
       embedded = null;
       ownTracks = [];
+      shared = undefined;
     };
 
     return {
+      htmlVideo: true,
       load(next) {
         const el = video.current;
         if (!el) return;
@@ -348,10 +375,14 @@ export function videoEngine(
           el.volume = Math.min(1, next.volume.volume);
           el.muted = next.volume.muted;
         }
-        if (readsOwnSubtitles(next.source)) {
+        shared = next.originalSubtitles
+          ? next.originalSubtitles.captions
+          : undefined;
+        const original = next.originalSubtitles ?? next;
+        if (original && readsOwnSubtitles(next.source)) {
           const opened = embeddedSubtitles(
-            next.url,
-            next.headers,
+            original.url,
+            original.headers,
             currentHost().fetchFile
           );
           embedded = opened;
@@ -391,8 +422,9 @@ export function videoEngine(
           pause: () => set({ paused: true }),
           play: () => set({ paused: false }),
           waiting: () => set({ waiting: true }),
-          canplay: () => set({ waiting: false }),
+          canplay: () => set({ waiting: false, paused: el.paused }),
           timeupdate: () => {
+            positionCaptions?.();
             embedded?.setPosition(el.currentTime * 1000, bufferedAhead(el));
             emit({
               type: 'position',
@@ -408,7 +440,8 @@ export function videoEngine(
             // A file the browser can't read may still play as the server converts it.
             if (
               !next.source.IsInfiniteStream &&
-              el.error?.code !== MediaError.MEDIA_ERR_NETWORK
+              (el.error?.code === MediaError.MEDIA_ERR_DECODE ||
+                el.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
             )
               return emit({
                 type: 'unplayable',
@@ -442,19 +475,25 @@ export function videoEngine(
         onFullscreen();
         el.autoplay = !next.paused;
         if (next.paused) set({ paused: true });
-        if (linkType(next.url) === HLS && !el.canPlayType(HLS))
-          void openHls(
+        if (linkType(next.url) === HLS) {
+          hls = openHls(
             el,
-            next,
-            () => file === next,
-            // One that never loaded, as from a site without CORS, is the link's fault.
-            (error) =>
-              emit({ type: 'failed', error, unsupported: !el.readyState })
-          ).then((opened) => {
-            if (file === next) hls = opened;
-            else opened?.destroy();
-          });
-        else el.src = next.url;
+            next.url,
+            next.source.IsInfiniteStream ? -1 : next.startMs / 1000,
+            (reason) =>
+              emit({
+                type: 'failed',
+                error:
+                  reason === 'unsupported'
+                    ? browserCannot()
+                    : t({
+                        comment: 'Follows "Playback failed:"',
+                        message: 'the stream stopped loading',
+                      }),
+                unsupported: !el.readyState,
+              })
+          );
+        } else el.src = next.url;
       },
       // Browsers keep a closed player in their media controls until its video drops the stream.
       close() {
@@ -507,6 +546,7 @@ export function videoEngine(
       },
       setSubtitleDelay(ms) {
         delayMs = ms;
+        positionCaptions?.();
         shiftCues();
         layer?.setDelay(ms);
       },
@@ -534,9 +574,13 @@ export function videoEngine(
       ...ownLines(() => embedded),
       subtitleFiles: {
         types: READABLE_SUBTITLE_TYPES,
+        windowed: true,
         add: async (added) => {
           checkSubtitleFile(added, READABLE_SUBTITLE_TYPES);
-          const { text, cues } = await readSubtitleFile(added);
+          const feed = feedFor(added);
+          const { text, cues } = feed
+            ? { text: null, cues: [] }
+            : await readSubtitleFile(added);
           const el = video.current;
           if (!el) return;
           const track = el.addTextTrack('subtitles', added.name);
@@ -546,7 +590,17 @@ export function videoEngine(
               new VTTCue(cue.startMs / 1000, cue.endMs / 1000, cue.text)
             );
           const id = `file:${files.length}`;
-          files = [...files, { id, label: added.name, track, text }];
+          files = [
+            ...files,
+            {
+              id,
+              label: added.name,
+              track,
+              text,
+              feed,
+              captionOrdinal: captionOrdinal(added),
+            },
+          ];
           listTracks();
           placeCues();
           setSubtitle(id);

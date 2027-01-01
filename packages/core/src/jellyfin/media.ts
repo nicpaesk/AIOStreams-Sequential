@@ -3,6 +3,7 @@ import { constants, getSimpleTextHash, hasTrackLists } from '../utils/index.js';
 import type { TitleMetadata } from '../debrid/base.js';
 import { withPlayPath } from '../debrid/utils.js';
 import { unwrapProxyUrl } from '../proxy/token.js';
+import type { MediaInfoRecord } from '../media-info/record.js';
 import { applyMediaInfo } from '../media-info/apply.js';
 import { mediaInfoIdentity, storedMediaInfoFor } from '../media-info/lookup.js';
 import { nzbUrlKey } from '../media-info/identity.js';
@@ -261,6 +262,47 @@ export async function applyStoredMediaInfo(
     ...fileExtension(record.parsedFile),
   };
   return true;
+}
+
+/** Compare the same normalized fields used by the player's track picker.
+ * Two tracks can share a codec and still be different languages or roles. */
+export function matchesPlaybackTracks(
+  source: MediaSourceRecord,
+  info: MediaInfoRecord,
+  choice: { audio?: number; subtitle?: number }
+): boolean {
+  const expected = source.parsedFile;
+  if (expected?.mediaInfoQuality !== 'probe') return true;
+  const fresh: { parsedFile?: ParsedFile } = {};
+  applyMediaInfo(fresh, info);
+  const same = (
+    before: MediaTrack | undefined,
+    after: MediaTrack | undefined
+  ) =>
+    !!before &&
+    !!after &&
+    (before.index === undefined || before.index === after.index) &&
+    before.codec === after.codec &&
+    before.lang === after.lang &&
+    before.title === after.title &&
+    !!before.commentary === !!after.commentary &&
+    !!before.forced === !!after.forced &&
+    !!before.original === !!after.original &&
+    !!before.dub === !!after.dub &&
+    !!before.hearingImpaired === !!after.hearingImpaired &&
+    !!before.visualImpaired === !!after.visualImpaired;
+  return (
+    (choice.audio === undefined ||
+      same(
+        expected.audioTracks?.[choice.audio],
+        fresh.parsedFile?.audioTracks?.[choice.audio]
+      )) &&
+    (choice.subtitle === undefined ||
+      same(
+        expected.subtitleTracks?.[choice.subtitle],
+        fresh.parsedFile?.subtitleTracks?.[choice.subtitle]
+      ))
+  );
 }
 
 export const FULL_SUPPORT: PlaySupport = {
@@ -585,10 +627,12 @@ function audioStreams(pf: ParsedFile | undefined): JellyfinMediaStream[] {
   }
   const languages = (pf?.languages ?? []).filter((l) => l && l !== 'Unknown');
   const audioTag = (pf?.audioTags ?? []).find((t) => t !== 'Unknown') as
-    AudioTag | undefined;
+    | AudioTag
+    | undefined;
   const codec = audioTag ? AUDIO_CODEC[audioTag] : undefined;
   const channelTag = (pf?.audioChannels ?? []).find((c) => c !== 'Unknown') as
-    AudioChannels | undefined;
+    | AudioChannels
+    | undefined;
   const channels = channelTag ? CHANNEL_COUNT[channelTag] : undefined;
   const layout = channelTag ? CHANNEL_LAYOUT[channelTag] : undefined;
   return [

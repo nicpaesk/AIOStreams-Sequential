@@ -733,6 +733,11 @@ export const settings = {
       'auto',
       CACHE_SIZES
     ),
+    compatibility: device<'auto' | 'manual' | 'off'>(
+      'aiostreams-web-compatibility',
+      'auto',
+      ['auto', 'manual', 'off']
+    ),
     quality: device<number>('aiostreams-web-player-quality', 0, QUALITIES),
     back: device<PlayerBack>(
       'aiostreams-web-player-back',

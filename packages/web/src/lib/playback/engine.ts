@@ -1,3 +1,4 @@
+import type { DeviceReadout } from './device-verification';
 import { HEADER_PRESETS } from '@aiostreams/core/src/utils/http/header-presets';
 import type { SubtitleStyle, VideoFit } from '@/lib/settings';
 import type { Span } from '@/lib/subtitles/align';
@@ -36,6 +37,14 @@ export interface EngineTrack extends Track {
 
 export interface EngineFile {
   url: string;
+  /** A replacement may omit the original file's own tracks or burn one in. */
+  originalSubtitles?:
+    | {
+        url: string;
+        headers?: Record<string, string>;
+        captions?: import('./caption-feed').CaptionFeed;
+      }
+    | false;
   headers?: Record<string, string>;
   startMs: number;
   /** Opens without playing. */
@@ -162,7 +171,9 @@ export interface PlannedSkip {
 }
 
 /** A player the page drives; the shared player hook does the rest. */
-export interface PlayerEngine {
+export interface PlayerEngine extends DeviceReadout {
+  /** Uses the browser's own decoders. */
+  htmlVideo?: boolean;
   load(file: EngineFile): void;
   close(): void;
   setPaused(paused: boolean): void;
@@ -204,7 +215,11 @@ export interface PlayerEngine {
     prepare(): void;
     stop(): void;
   };
-  subtitleFiles?: { types: readonly string[]; add(file: File): Promise<void> };
+  subtitleFiles?: {
+    windowed?: boolean;
+    types: readonly string[];
+    add(file: File): Promise<void>;
+  };
   stats?: EngineStats;
   /** Picks tracks from the user's settings as the file opens. */
   picksTracks?: boolean;

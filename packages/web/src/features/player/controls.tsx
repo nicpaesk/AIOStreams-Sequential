@@ -19,7 +19,10 @@ import { cn } from '@aiostreams/ui/core/styling';
 import { touchScreen, tvLayout } from '@/lib/device';
 import { clock, clockTime, itemSubtitle, itemTitle } from '@/lib/format';
 import { currentHost } from '@/lib/hosts';
-import type { PlayerController } from '@/lib/playback/controller';
+import {
+  readyForControls,
+  type PlayerController,
+} from '@/lib/playback/controller';
 import { settings, useSetting } from '@/lib/settings';
 import { delayNotice, syncNotice } from '@/lib/subtitles/delay';
 import { useLatest } from '@/hooks/use-latest';
@@ -173,8 +176,7 @@ export function PlayerControls({
   const scrubbing = useLive(scrub, (s) =>
     s ? (s.resume === undefined ? 'touch' : 'remote') : null
   );
-  // Until the first frame only Back works; a player in its own window is watched there.
-  const ready = state.started || !!player.external;
+  const ready = readyForControls(state) || !!player.external;
   const busy =
     menus > 0 ||
     picking !== null ||
@@ -203,8 +205,8 @@ export function PlayerControls({
   // The video appears without the controls, unless it opens paused.
   const [wakeFirst] = React.useState(showAtOpen && ready);
   React.useEffect(() => {
-    if (!ready || latest.current.state.paused) return;
-    if (wakeFirst) wake();
+    if (!ready) return;
+    if (wakeFirst || latest.current.state.paused) wake();
     else hide();
   }, [ready, latest, hide, wake, wakeFirst]);
   const wasPaused = React.useRef<boolean | null>(null);
@@ -313,6 +315,8 @@ export function PlayerControls({
   const closeByEar = React.useCallback(() => setByEar(false), []);
   const closeChapters = React.useCallback(() => setChapters(false), []);
 
+  // A host can load generated captions without offering a local file picker.
+  const picker = currentHost().noFilePicker ? undefined : player.subtitleFiles;
   const fileInput = React.useRef<HTMLInputElement>(null);
   const addSubtitleFile = (file: File) =>
     latest.current.subtitleFiles?.add(file).then(
@@ -322,9 +326,7 @@ export function PlayerControls({
       },
       (e: Error) => showNotice(e.message)
     );
-  const dragging = useFileDrop(
-    player.subtitleFiles ? addSubtitleFile : undefined
-  );
+  const dragging = useFileDrop(picker ? addSubtitleFile : undefined);
 
   const [fit, setFit] = useSetting(settings.video.fit);
   const gestures = usePlayerGestures({
@@ -627,12 +629,12 @@ export function PlayerControls({
           </div>
         </div>
       )}
-      {player.subtitleFiles && (
+      {picker && (
         <input
           ref={fileInput}
           type="file"
           hidden
-          accept={player.subtitleFiles.types.map((t) => `.${t}`).join(',')}
+          accept={picker.types.map((t) => `.${t}`).join(',')}
           onChange={(e) => {
             const file = e.target.files?.[0];
             e.target.value = '';
@@ -751,7 +753,7 @@ export function PlayerControls({
                 : undefined
             }
             onPlaylist={playlist ? () => setListing(true) : undefined}
-            onAddFile={() => fileInput.current?.click()}
+            onAddFile={picker ? () => fileInput.current?.click() : undefined}
             onSyncByEar={() => setByEar(true)}
             onSyncToLine={pickLine}
             onParty={onParty}

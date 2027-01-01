@@ -10,12 +10,161 @@ msgstr ""
 msgid "(you)"
 msgstr ""
 
+#: src/features/versions/version-list.tsx
+msgid "Audio may not play here"
+msgstr ""
+
 #: src/app/settings/playback.tsx
 msgid "Auto-play when only one version is available"
 msgstr ""
 
+#: src/lib/playback/use-repair.ts
+msgid "Burn into SDR video with stereo audio"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Burn into the video for this play"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Burn into the video in SDR"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Burn into the video with stereo audio"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Convert HDR to SDR at the same resolution"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Convert HDR to SDR with stereo audio at the same resolution"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Convert to H.264 at the same resolution"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix audio and video"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix audio"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix HDR video"
+msgstr ""
+
+#: src/features/player/options.tsx
+msgid "Fix playback"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix subtitles · {name}"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix video"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Fix washed-out colours"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "H.264 video at the same resolution with stereo audio"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Keep the original video and audio"
+msgstr ""
+
+#: src/features/versions/version-list.tsx
+msgid "Listed codecs look compatible"
+msgstr ""
+
+#: src/app/settings/player.tsx
+msgid "Manual fixes only"
+msgstr ""
+
+#: src/app/settings/player.tsx
+msgid "On this device, try the original first. Automatic can fix unsupported audio in the browser. Choose Fix playback in the player for other problems. Video keeps its original resolution."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Play this audio track in stereo"
+msgstr ""
+
+#: src/app/settings/player.tsx
+msgid "Playback compatibility"
+msgstr ""
+
+#: src/lib/playback/use-device-verification.ts
+msgid "Playing in SDR at the original resolution."
+msgstr ""
+
+#: src/lib/playback/use-device-verification.ts
+msgid "Playing with stereo audio."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Preparing playback…"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Preparing this fix took too long. Try another version."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Restore original playback"
+msgstr ""
+
+#: src/lib/playback/use-device-verification.ts
+msgid "The fix couldn’t play. Returning to the original stream."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "The server is busy. Try again shortly."
+msgstr ""
+
+#. Follows "Playback failed:"
+#: src/lib/playback/video.ts
+msgid "this browser cannot play this version. Try another version, an external player or the desktop app."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "This fix couldn’t be verified. Playback was left unchanged."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "This fix is unavailable. Try another version."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "This play has expired. Reopen this version to try again."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Try a different container"
+msgstr ""
+
 #: src/app/settings/playback.tsx
 msgid "Turn this off to review the details and select the version before playback starts."
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Use plain text without re-encoding video"
+msgstr ""
+
+#: src/lib/playback/use-repair.ts
+msgid "Use the matching AAC track without re-encoding"
+msgstr ""
+
+#: src/features/versions/version-list.tsx
+msgid "Video may not play here"
 msgstr ""
 
 #. placeholder {0}: badges.length
@@ -3548,6 +3697,7 @@ msgstr ""
 msgid "Ocean"
 msgstr ""
 
+#: src/app/settings/player.tsx
 #: src/app/settings/audio.tsx
 #: src/app/settings/interface.tsx
 #: src/app/settings/streaming.tsx
@@ -6144,11 +6294,6 @@ msgstr ""
 
 #: src/app/settings/player.tsx
 msgid "This browser"
-msgstr ""
-
-#. Follows "Playback failed:"
-#: src/lib/playback/video.ts
-msgid "this browser cannot play this version. Nothing is converted on the server, so try another version, an external player or the desktop app."
 msgstr ""
 
 #: src/lib/file-store.ts

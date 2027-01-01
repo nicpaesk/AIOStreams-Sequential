@@ -9,6 +9,7 @@ const FRAME_SAMPLE = 5;
 const MAX_TEXT = 512;
 
 interface FfprobeStream {
+  duration?: string;
   index: number;
   codec_type?: string;
   codec_name?: string;
@@ -152,6 +153,14 @@ interface FrameFacts {
   hdr10Plus: Set<number>;
 }
 
+function streamDuration(stream: FfprobeStream): number | undefined {
+  const seconds = number(stream.duration);
+  if (seconds !== undefined) return seconds;
+  const tag = stream.tags?.DURATION ?? stream.tags?.duration;
+  const time = tag?.match(/^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$/);
+  return time ? number(+time[1] * 3600 + +time[2] * 60 + +time[3]) : undefined;
+}
+
 function toTrack(
   stream: FfprobeStream,
   frames: FrameFacts | undefined
@@ -159,6 +168,7 @@ function toTrack(
   const flag = (name: string) => stream.disposition?.[name] === 1 || undefined;
   const common = {
     index: stream.index,
+    duration: streamDuration(stream),
     codec: text(stream.codec_name),
     profile: text(stream.profile),
     language: text(stream.tags?.language),
@@ -247,11 +257,21 @@ function frameFacts(output: FfprobeOutput): FrameFacts {
 export async function probeMediaInfo(
   path: string,
   url: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  localFileOnly = false
 ): Promise<MediaInfoRecord | undefined> {
+  const restrict = localFileOnly
+    ? [
+        '-protocol_whitelist',
+        'http,tcp',
+        '-format_whitelist',
+        'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,flv,ogg',
+      ]
+    : [];
   const output = await run(
     path,
     [
+      ...restrict,
       '-skip_frame:v',
       'nokey',
       '-show_format',
@@ -281,6 +301,7 @@ export async function probeMediaInfo(
     frames = await run(
       path,
       [
+        ...restrict,
         '-select_streams',
         'v',
         '-show_streams',

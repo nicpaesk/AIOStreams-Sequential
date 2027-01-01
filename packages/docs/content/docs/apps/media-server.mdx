@@ -27,9 +27,9 @@ Its settings are on the configure page: addresses, Quick Connect, versions and s
 - **Check the instance allows it.** It is on by default. If the buttons under **AIOStreams app → Setup** are greyed out, the instance owner has turned it off.
 
 <Callout type="info">
-  Streams are **played directly**, never transcoded. Your app has to be able to
-  play the file as it is, so a device that struggles with a format in other apps
-  will struggle here too. Picking another version usually helps.
+  The player tries the original file first. If your instance supports
+  [playback fixes](#playback-fixes), the AIOStreams app can help with
+  incompatible formats. You can always pick another version.
 </Callout>
 
 ## Profiles and PINs
@@ -154,7 +154,25 @@ The tracks a version starts on follow each profile's audio and subtitle language
 
 - **No streams found** is shown when your addons returned nothing playable and none of them reported why. When one did, its error is listed in place of it, the same message Stremio would show. Either is looked up again after a few minutes.
 - **Some streams never appear as versions.** Torrents and releases from the NNTP service have no link to play, so only the desktop, Android, iOS and Apple TV apps list them, with **Play torrent versions** or **Play usenet versions** on. A stream that needs custom request headers can only be played in an app through a proxy, set up under **Proxy** on the configure page, so without one it is left out.
-- **A version will not start.** Try another version. Because nothing is transcoded, a file your device cannot decode will not play.
+- **A version will not start.** Try another version or one of the available playback fixes.
+
+### Playback fixes
+
+The browser checks its own playback support while you browse. Hints beside versions are estimates. The player tries the original file first, including on an SDR screen or stereo speakers, where it may handle HDR and surround audio locally. Each device checks for itself. There is no setup test.
+
+When playback starts or the output changes, the player checks the current file in the background. Depending on the device, it can see decoded audio bytes, rendered frames, selected tracks and the decoder clock. The results stay with this play. They cannot establish whether a speaker is audible or whether HDR colours look correct. HDR conversion is always a manual choice.
+
+Choose **Settings → Player → Playback compatibility** on each device. **Automatic** tries the original first. When the browser reports an unsupported audio codec and fails to decode sound, the player can select an existing AAC track in the same language and role. For an eligible file with a single incompatible audio track and compatible H.264 video, it can also request stereo AAC while keeping the video. Automatic server switching requires a browser that reports decoded audio bytes. **Manual fixes only** leaves the choice to you. **Off** cancels pending fixes and returns to the original stream.
+
+The server checks the actual output segment. On browsers that can open a second player, the app plays a short muted sample of that rendition at the current position before switching. It checks for advancing video and audio when the original has sound. For manual fixes where decoded byte counts are unavailable, it checks that the player found the audio track. TVs and native app players use the server check and monitor startup on the active player. If startup fails, the player returns to the original once.
+
+**Fix playback** in the player offers options for this version. Try another container to keep the video and use a compatible audio track, or fix the sound alone to keep the video. The player tells you when a video fix also needs stereo audio. If colours look wrong, choose the HDR fix. Video conversion keeps the original resolution and may change visual quality. It can take substantial CPU time, especially at 4K. There is no mobile quality or bitrate preset.
+
+The player normally draws subtitles locally. Standalone text files load in full. When a movie contains the subtitles, a page player can fetch the lines near the current scene first. Seeking gives the new scene priority. During an audio or video fix, the server can also collect the selected plain text from the same FFmpeg process.
+
+For a known embedded track, a text fix adds plain WebVTT and can lose styling. A picture subtitle fix burns the selected track into the video for this play. Already hardcoded subtitles are part of the picture. **Restore original playback** switches back near the current position. For a text fix, change or turn off subtitles in the subtitle menu.
+
+Fixes are available for eligible on-demand sources that the instance can read safely, such as supported engine streams, TorBox and proxied files. Live TV, downloads, external players, watch parties and third-party Jellyfin clients keep their usual playback paths.
 
 ### Skipping intros and credits
 
@@ -246,10 +264,31 @@ What a tool can't get from AIOStreams:
 
 - **Addresses and locations.** AIOStreams does not record where anyone watches from, so rules built on IP addresses, such as account-sharing detection, have nothing to go on.
 - **Stopping a stream or sending a message.** Apps can't be controlled remotely.
-- **Transcoding and quality details.** Everything plays directly, and the stream details are not reported.
+- **Transcoding and quality details.** The app's compatibility fixes do not publish detailed encoder statistics.
 - **Every title.** Each library lists at most `JELLYFIN_MAX_CATALOG_ITEMS` titles, and episodes are listed per show, not per library.
 
 ## For instance owners
+
+### Enabling playback fixes
+
+This is opt-in. Set `COMPATIBILITY_FFMPEG` to an executable path and restart the server. Use a full FFmpeg build with lavfi, libx264, AAC, zscale, tonemap, overlay, WebVTT, the segment muxer and MPEG-TS. The server runs short local samples and advertises the operations that pass. It checks each requested plan against the actual source too. The Docker image includes ffprobe. Mount a matching static FFmpeg binary read-only in the container. For example, add these entries to the existing service and keep its other environment variables and volumes.
+
+```yaml
+environment:
+  COMPATIBILITY_FFMPEG: /usr/local/bin/ffmpeg
+volumes:
+  - ./ffmpeg:/usr/local/bin/ffmpeg:ro
+```
+
+The service needs a writable temporary directory. Budget for two simultaneous video streams, one additional job during a change of fix, and a separate text extraction. Each stream has a monitored 512 MiB temporary window. Inactive jobs expire after two minutes without requests. The app returns to the paused original after five minutes on a paused fix. The server also releases jobs after 15 minutes without segment requests.
+
+Keep each play on the same server process, including its initial PlaybackInfo request. Each selection expires after four hours of inactivity. The app renews the selection every 15 minutes while playing. The server keeps up to 512 selections per process. Where the server can renew an expired provider URL, it retries the failed range once after checking the file size and comparing a strong ETag or sampled bytes. If the check fails, reopen the version.
+
+Probe and caption results share a five-minute, 16 MiB cache. A separate bounded cache holds MKV and MP4 indexes. Each embedded text request can read up to 64 MiB of input and return up to 4 MiB of WebVTT. Only complete tracks enter the full subtitle cache. For files with sparse or missing indexes, a distant seek can exceed the read limit. Use a standalone subtitle file if this happens. Copying video requires an accessible Matroska or MP4 keyframe index. Unsupported or incomplete media stays on the current stream.
+
+Use HTTPS and keep short-lived HLS links private, including in access logs. The player can read a playlist or segment with the random job URL. Starting, renewing or stopping a job requires authentication. Leave the variable unset to disable the conversion endpoints.
+
+### General settings
 
 The media server, skip markers and watch-state sync are on by default. The settings are under **Dashboard → Settings → Media server** and **Watch State**; see [environment variables](/configuration/environment-variables) for all of them.
 

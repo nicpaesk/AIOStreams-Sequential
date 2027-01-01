@@ -1,3 +1,4 @@
+import type { DeviceReadout } from './device-verification';
 import { t } from '@lingui/core/macro';
 import { storage } from '@/lib/storage';
 import type { JellyfinClient } from '@/lib/jellyfin/client';
@@ -9,7 +10,7 @@ import { subtitleType, type SubtitleFacts } from '@/lib/subtitles/tracks';
 import { tagName } from '@/lib/languages';
 import type { Playhead } from './playhead';
 import type { Open, ThumbnailFeed } from './thumbnails';
-import type { PlannedSkip, StatsRow, VideoFrame } from './engine';
+import type { EngineFile, PlannedSkip, StatsRow, VideoFrame } from './engine';
 import type { PlaybackPrefs } from '@/lib/jellyfin/user-config';
 import type { EngineStream } from '@/lib/streams';
 import type {
@@ -25,6 +26,8 @@ export interface Track {
   detail?: string;
   lang?: string;
   origin?: 'file' | 'server' | 'added';
+  /** A text repair for this embedded stream, distinct from a user upload. */
+  captionOrdinal?: number;
   /** A subtitle's title and flags, which its type is read from. */
   facts?: SubtitleFacts;
 }
@@ -48,6 +51,7 @@ export interface PlayerState {
   /** Positive shows subtitles later. */
   subtitleDelayMs: number;
   error: string | null;
+  decodeFailure?: boolean;
   reconnecting?: boolean;
   /** The sound goes out undecoded, which a change of speed can't stretch. */
   passthrough?: boolean;
@@ -56,6 +60,10 @@ export interface PlayerState {
   /** In the engine's own picture-in-picture window, not on the page. */
   pictureInPicture?: boolean;
 }
+
+/** An intentionally paused file, or blocked autoplay, must still offer Play. */
+export const readyForControls = (state: PlayerState) =>
+  state.started || (state.loaded && state.paused);
 
 /**
  * What some players add to what a browser's video can do. `anyFormat` opens any container and codec; with
@@ -138,7 +146,13 @@ export const toggleStats = (stats: PlayerStats) =>
   stats.show(stats.page ? null : stats.pages[0].id);
 
 /** One set of controls over whichever player the page runs in. */
-export interface PlayerController {
+export interface PlayerController extends DeviceReadout {
+  htmlVideo?: boolean;
+  fixPlayback?: {
+    options: Track[];
+    active: string | null;
+    run(id: string): void;
+  };
   state: PlayerState;
   playhead: Playhead;
   audioTracks: Track[];
@@ -187,6 +201,7 @@ export interface PlayerController {
   stats?: PlayerStats;
   /** Loads a subtitle file from this device; `types` are the extensions it reads. */
   subtitleFiles?: {
+    windowed?: boolean;
     types: readonly string[];
     add(file: File): Promise<void>;
   };
@@ -219,6 +234,14 @@ export interface QueuedItem {
 }
 
 export interface PlayerOptions {
+  /** Temporary subtitle files shared only by the page players for this play. */
+  addedSubtitles?: { current: File[] };
+  originalSubtitles?: EngineFile['originalSubtitles'];
+  resumeTracks?: {
+    audio?: string | null;
+    subtitle?: string | null;
+    rate: number;
+  };
   client: JellyfinClient;
   item: BaseItemDto;
   source: SourceInfo;

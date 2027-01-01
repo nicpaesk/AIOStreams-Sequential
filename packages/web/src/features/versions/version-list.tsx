@@ -25,6 +25,8 @@ import { copyToClipboard } from '@aiostreams/ui/utils/clipboard';
 import { useQueryClient } from '@tanstack/react-query';
 import { tvLayout } from '@/lib/device';
 import { useSession } from '@/lib/jellyfin/session';
+import { hintFor } from '@/lib/playback/compatibility-policy';
+import { useCapabilities } from '@/lib/playback/use-capabilities';
 import { useFeature } from '@/lib/jellyfin/server-info';
 import {
   usePlaybackInfo,
@@ -118,6 +120,8 @@ export function Versions({
   const mayDownload = useMayDownload();
   const replaceVersion = useReplaceVersion();
   const download = request.download;
+  const [compatibility] = useSetting(settings.player.compatibility);
+  const caps = useCapabilities(!download && compatibility !== 'off');
   const [startMs, setStartMs] = React.useState(request.startMs);
   const [filter, setFilter] = React.useState('');
   const quickFilters = useQuickFilters();
@@ -511,6 +515,7 @@ export function Versions({
         {rows.map((source) => {
           if (isNotice(source))
             return <Notice key={source.Id} notice={source} />;
+          const hint = hintFor(source, caps);
           const link = directUrl(client, item.Id!, source);
           const actions = [
             ...(!download && mayDownload && downloadable(source)
@@ -606,6 +611,21 @@ export function Versions({
                       )}
                     >
                       {source.aiostreams.description}
+                    </span>
+                  )}
+                  {hint && (
+                    <span
+                      data-ui="version-compatibility"
+                      className={cn(
+                        'block pt-1 text-xs',
+                        hint === 'likely' ? 'text-green-300' : 'text-amber-300'
+                      )}
+                    >
+                      {hint === 'likely'
+                        ? t`Listed codecs look compatible`
+                        : hint === 'audio'
+                          ? t`Audio may not play here`
+                          : t`Video may not play here`}
                     </span>
                   )}
                   {!!shownBadges.get(source)?.length && (

@@ -27,7 +27,7 @@ import {
   type ServerSubtitle,
   type VideoFrame,
 } from '@/lib/playback/engine';
-import type { AvPlay } from '.';
+import type { AvPlay, AvPlayTrack } from '.';
 
 interface AvTrack {
   index: number;
@@ -41,15 +41,20 @@ const TICK_MS = 250;
 /** Samsung's TVs since 2018 can't decode it. */
 const DTS = /dts/i;
 
+function trackInfo(track?: AvPlayTrack): Record<string, string> {
+  try {
+    return JSON.parse(track?.extra_info ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+
 function tracksOf(av: AvPlay, type: 'AUDIO' | 'TEXT'): AvTrack[] {
   return av
     .getTotalTrackInfo()
     .filter((t) => t.type === type)
     .map((t, i) => {
-      let info: Record<string, string> = {};
-      try {
-        info = JSON.parse(t.extra_info) ?? {};
-      } catch {}
+      const info = trackInfo(t);
       const language = info.language ?? info.track_lang;
       const codec = info.fourCC;
       return {
@@ -77,10 +82,7 @@ function errorMessage(error: unknown): string {
 function videoSizeOf(av: AvPlay): { width: number; height: number } | null {
   try {
     const video = av.getCurrentStreamInfo().find((t) => t.type === 'VIDEO');
-    const info = JSON.parse(video?.extra_info ?? '{}') as Record<
-      string,
-      string
-    >;
+    const info = trackInfo(video);
     const width = Number(info.Width ?? info.width);
     const height = Number(info.Height ?? info.height);
     return width && height ? { width, height } : null;
@@ -322,6 +324,25 @@ export const avPlayEngine: EngineFactory = (emit) => {
   };
 
   return {
+    playbackSignals() {
+      const current = av.getCurrentStreamInfo();
+      const video = current.find((t) => t.type === 'VIDEO');
+      const audio = current.find((t) => t.type === 'AUDIO');
+      const format = trackInfo(video);
+      // A failure to expose *any* current streams is inconclusive on older sets.
+      return {
+        engine: 'avplay',
+        hasVideo: video || audio ? !!video : undefined,
+        hasAudio: video || audio ? !!audio : undefined,
+        positionMs: av.getCurrentTime(),
+        videoCodec: format.fourCC,
+        width: Number(format.Width ?? format.width) || undefined,
+        height: Number(format.Height ?? format.height) || undefined,
+        audioCodec:
+          trackInfo(audio).fourCC ??
+          audioTracks.find((t) => t.index === audio?.index)?.codec,
+      };
+    },
     load(next) {
       teardown();
       file = next;
@@ -346,8 +367,9 @@ export const avPlayEngine: EngineFactory = (emit) => {
       textTracks = [];
       prepared = false;
       lost.clear();
-      if (readsOwnSubtitles(next.source)) {
-        const opened = embeddedSubtitles(next.url, next.headers);
+      const original = next.originalSubtitles ?? next;
+      if (original && readsOwnSubtitles(next.source)) {
+        const opened = embeddedSubtitles(original.url, original.headers);
         embedded = opened;
         void opened.subtitles.then((found) => {
           if (embedded !== opened) return;
@@ -388,7 +410,7 @@ export const avPlayEngine: EngineFactory = (emit) => {
           emit({ type: 'loaded' });
         });
         if (next.startMs) seekTo(next.startMs);
-        if (next.paused) return report({ paused: true });
+        if (next.paused) return report({ paused: true, waiting: false });
         run(() => {
           av.play();
           report({ paused: false });

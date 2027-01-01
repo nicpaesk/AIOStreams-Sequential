@@ -3,6 +3,7 @@ import { Trans } from '@lingui/react/macro';
 import React from 'react';
 import {
   LuActivity,
+  LuWrench,
   LuAudioLines,
   LuCaptions,
   LuCaptionsOff,
@@ -690,7 +691,7 @@ export function OptionButtons({
   onChapters?: () => void;
   onChannels?: () => void;
   onPlaylist?: () => void;
-  onAddFile(): void;
+  onAddFile?(): void;
   onSyncByEar(): void;
   onSyncToLine(): void;
   quality?: Quality;
@@ -777,7 +778,7 @@ export function OptionButtons({
           }
         />
       )}
-      {(player.subtitleTracks.length > 0 || player.subtitleFiles) && (
+      {(player.subtitleTracks.length > 0 || onAddFile) && (
         <Menu
           name="subtitles"
           label={t`Subtitles`}
@@ -794,7 +795,7 @@ export function OptionButtons({
           onSelect={player.setSubtitle}
           {...menuState('subtitles')}
           action={
-            player.subtitleFiles && {
+            onAddFile && {
               name: 'add-file',
               label: t`Add a file…`,
               icon: <LuFilePlus className="flex-none" />,
@@ -857,6 +858,17 @@ export function OptionButtons({
           value={String(state.rate)}
           onSelect={(id) => id && player.setRate?.(Number(id))}
           {...menuState('speed')}
+        />
+      )}
+      {player.fixPlayback && (
+        <Menu
+          name="fix-playback"
+          label={t`Fix playback`}
+          icon={<LuWrench />}
+          options={player.fixPlayback.options}
+          value={player.fixPlayback.active}
+          onSelect={(id) => id && player.fixPlayback?.run(id)}
+          {...menuState('fix-playback')}
         />
       )}
       {quality && (

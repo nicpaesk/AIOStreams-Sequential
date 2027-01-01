@@ -9,7 +9,6 @@ import { savedSubtitleDelay } from '@/lib/subtitles/delay';
 import { subtitleUrl, textSubtitles } from '@/lib/subtitles/tracks';
 import { SUBTITLE_LIFT_MS, subtitleHeight } from '@/lib/subtitles/style';
 import type { MediaStream } from '@/lib/jellyfin/types';
-import { currentHost } from '@/lib/hosts';
 import { appLog } from '@/lib/hosts/shell/bridge';
 import { streamRows } from '@/lib/streams';
 import { useLatest } from '@/hooks/use-latest';
@@ -83,6 +82,7 @@ function serverSubtitles(
 
 const asTrack = (track: EngineTrack): Track => ({
   id: track.id,
+  captionOrdinal: track.captionOrdinal,
   lang: track.lang,
   ...trackRow(track, track.type, track.label),
 });
@@ -190,6 +190,7 @@ export function usePlayer(
   const fileFor = (from: number): EngineFile => ({
     url,
     headers: opts.headers,
+    originalSubtitles: opts.originalSubtitles,
     startMs: from,
     paused: opts.startPaused,
     preview: opts.preview,
@@ -226,7 +227,13 @@ export function usePlayer(
   };
   const restart = () => {
     setRetry(undefined);
-    patch({ error: null, started: false, loaded: false, waiting: true });
+    patch({
+      error: null,
+      decodeFailure: false,
+      started: false,
+      loaded: false,
+      waiting: true,
+    });
   };
 
   // Reopening keeps the last picture and the controls up, unlike a restart.
@@ -256,6 +263,9 @@ export function usePlayer(
   });
 
   const settingsPick = React.useRef<string | null>(null);
+  const resumed = React.useRef(false);
+  const loadedFiles = React.useRef(new WeakSet<PlayerEngine>());
+  const generation = React.useRef(0);
   const pickTracks = (subtitleOnly = false) => {
     const { tracks, audio, subtitle } = live.current;
     const shown = shownSubtitle(tracks, subtitle, timing.retimed);
@@ -277,7 +287,12 @@ export function usePlayer(
     active.current.setSubtitles(servers);
     const { loaded, tracks, subtitle } = live.current;
     const shown = shownSubtitle(tracks, subtitle, timing.retimed);
-    if (loaded && shown === settingsPick.current) pickTracks(true);
+    if (
+      loaded &&
+      shown === settingsPick.current &&
+      latest.current.resumeTracks?.subtitle !== null
+    )
+      pickTracks(true);
   });
   React.useEffect(() => {
     if (laterSubtitles?.length) addLater.current();
@@ -327,12 +342,54 @@ export function usePlayer(
       case 'chapters':
         return setChapters(event.chapters);
       case 'loaded': {
+        // Page engines number added files in insertion order. Rebuild that
+        // list before resolving the saved track ID, once per engine.
+        const target = active.current;
+        const files = latest.current.addedSubtitles?.current;
+        const add = target.subtitleFiles?.add;
+        if (add && files?.length && !loadedFiles.current.has(target)) {
+          loadedFiles.current.add(target);
+          const opened = generation.current;
+          const current = () =>
+            active.current === target && generation.current === opened;
+          const restore = async () => {
+            for (const file of files.slice()) {
+              if (!current()) return;
+              await add(file);
+            }
+          };
+          // Stop at an unreadable file so a later one cannot take its ID.
+          void restore()
+            .catch(() => {})
+            .then(() => {
+              if (!current()) return;
+              target.setSubtitle(null);
+              handle.current({ type: 'loaded' });
+            });
+          return;
+        }
         patch({ loaded: true });
         const kept = carried.current;
         carried.current = null;
         if (kept) {
           if (kept.audio) setAudio(kept.audio);
           return setSubtitle(kept.subtitle);
+        }
+        const resume = latest.current.resumeTracks;
+        if (resume && !resumed.current) {
+          resumed.current = true;
+          if (resume.rate !== 1) engine.setRate?.(resume.rate);
+          const has = (id: string) =>
+            live.current.tracks.some((t) => t.id === id);
+          if (resume.audio && has(resume.audio)) setAudio(resume.audio);
+          const sub = resume.subtitle;
+          if (
+            sub === null ||
+            (sub &&
+              (has(sub) || latestServers.current.some((s) => s.id === sub)))
+          ) {
+            return setSubtitle(sub);
+          }
         }
         return pickTracks();
       }
@@ -373,7 +430,8 @@ export function usePlayer(
         return failover.failed(event.error, event.retry);
       }
       case 'unplayable': {
-        if (!chain[engineAt.current + 1]) return patch({ error: event.reason });
+        if (!chain[engineAt.current + 1])
+          return patch({ error: event.reason, decodeFailure: true });
         appLog(
           'info',
           `player: the next engine plays this version: ${event.reason}`
@@ -487,7 +545,10 @@ export function usePlayer(
     if (file.volume) patch(file.volume);
     carried.current = null;
     (engineAt.current ? use(0) : active.current).load(file);
-    return () => active.current.close();
+    return () => {
+      generation.current++;
+      active.current.close();
+    };
     // Reloading restarts playback, so only a new url or start does it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, startMs]);
@@ -579,24 +640,32 @@ export function usePlayer(
   });
   const { shown, retimed } = timing;
   const subtitleTracks = tracks.filter((t) => t.type === 'subtitle');
-  const { stats } = engine;
+  const { stats, subtitleFiles } = engine;
+  const { addedSubtitles } = opts;
   return {
+    htmlVideo: engine.htmlVideo,
+    playbackSignals: engine.playbackSignals,
+    onOutputChange: engine.onOutputChange,
     state: { ...state, subtitle: shown },
     playhead,
     audioTracks: tracks.filter((t) => t.type === 'audio').map(asTrack),
     subtitleTracks: [
       ...subtitleTracks
         .filter((t) => !t.external)
-        .map((t): Track => ({
-          ...asTrack(t),
-          origin: 'file',
-          facts: trackFacts(t),
-        })),
-      ...servers.map((s): Track => ({
-        ...serverTrack(s),
-        origin: 'server',
-        facts: serverFacts(s),
-      })),
+        .map(
+          (t): Track => ({
+            ...asTrack(t),
+            origin: 'file',
+            facts: trackFacts(t),
+          })
+        ),
+      ...servers.map(
+        (s): Track => ({
+          ...serverTrack(s),
+          origin: 'server',
+          facts: serverFacts(s),
+        })
+      ),
       ...subtitleTracks
         .filter(
           (t) =>
@@ -604,11 +673,13 @@ export function usePlayer(
             !t.server &&
             !Object.values(retimed).some((c) => c.name === t.title)
         )
-        .map((t): Track => ({
-          ...asTrack(t),
-          origin: 'added',
-          facts: trackFacts(t),
-        })),
+        .map(
+          (t): Track => ({
+            ...asTrack(t),
+            origin: 'added',
+            facts: trackFacts(t),
+          })
+        ),
     ],
     subtitleText,
     subtitleLift: shownLift,
@@ -638,9 +709,21 @@ export function usePlayer(
       return text === null ? null : plainLines(parseSubtitle(text));
     },
     autoSync: timing.autoSync,
-    subtitleFiles: currentHost().noFilePicker
-      ? undefined
-      : engine.subtitleFiles,
+    subtitleFiles:
+      subtitleFiles && addedSubtitles
+        ? {
+            types: subtitleFiles.types,
+            windowed: subtitleFiles.windowed,
+            async add(file) {
+              const opened = generation.current;
+              await subtitleFiles.add(file);
+              if (active.current !== engine || generation.current !== opened)
+                return;
+              loadedFiles.current.add(engine);
+              addedSubtitles.current.push(file);
+            },
+          }
+        : subtitleFiles,
     toggleFullscreen:
       engine.toggleFullscreen && (() => engine.toggleFullscreen!()),
     togglePictureInPicture:

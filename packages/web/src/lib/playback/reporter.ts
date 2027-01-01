@@ -44,6 +44,7 @@ export class PlaybackReporter {
     private readonly position: () => {
       ms: number;
       paused: boolean;
+      method?: 'remux' | 'transcode';
       durationMs?: number;
       /** Stream indexes in the version's list, where the player's tracks map to one. */
       audio?: number;
@@ -52,7 +53,14 @@ export class PlaybackReporter {
   ) {}
 
   private body(extra: Record<string, unknown> = {}) {
-    const { ms, paused, durationMs = 0, audio, subtitle } = this.position();
+    const {
+      ms,
+      paused,
+      durationMs = 0,
+      audio,
+      subtitle,
+      method,
+    } = this.position();
     const measured =
       !this.info.live && Number.isFinite(durationMs) && durationMs > 0;
     const positionMs = this.finished && measured ? durationMs : ms;
@@ -68,7 +76,12 @@ export class PlaybackReporter {
       AudioStreamIndex: audio,
       SubtitleStreamIndex: subtitle,
       CanSeek: true,
-      PlayMethod: this.info.transcode ? 'Transcode' : 'DirectPlay',
+      PlayMethod:
+        method === 'remux'
+          ? 'DirectStream'
+          : method === 'transcode' || this.info.transcode
+            ? 'Transcode'
+            : 'DirectPlay',
       LiveStreamId: this.info.transcode?.liveStreamId,
       ...extra,
     };
@@ -106,9 +119,10 @@ export class PlaybackReporter {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     // keepalive lets the report leave while the page is closing.
+    const body = this.body();
     return this.client
       .request('POST', '/Sessions/Playing/Stopped', {
-        body: this.body(),
+        body,
         keepalive: true,
       })
       .then(
@@ -116,7 +130,7 @@ export class PlaybackReporter {
         (error: unknown) => {
           // Sent later it would save a position, which a live stream has none of.
           if (!(error instanceof ConnectionError) || this.info.live) return;
-          const { PositionTicks, RunTimeTicks } = this.body();
+          const { PositionTicks, RunTimeTicks } = body;
           storage.set(PENDING_KEY, [
             ...pendingStops(),
             {

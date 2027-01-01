@@ -15,6 +15,7 @@ import {
   requestOrigin,
   resolveConfig,
 } from './context.js';
+import { readiness } from './compatibility/readiness.js';
 import { relayMode } from '../../party/mode.js';
 import { prefsScope } from './preferences.js';
 
@@ -61,7 +62,10 @@ const FEATURES = {
 
 export async function publicInfo(req: Request) {
   const addressed = addressedConfig(req);
-  const config = await configOf(req);
+  const [config, modes] = await Promise.all([
+    configOf(req),
+    readiness(appConfig.mediaInfo.ffprobePath),
+  ]);
   return {
     LocalAddress: `${requestOrigin(req)}${req.baseUrl}`.replace(/\/$/, ''),
     ServerName: config?.addonName || serverName(),
@@ -75,7 +79,7 @@ export async function publicInfo(req: Request) {
       pinSignIn: appConfig.jellyfin.pinSignIn && !!mountOf(req),
       /** A user's own sign-in address, which signs in that user alone. */
       personal: !!req.jfMount?.profile,
-      features: FEATURES,
+      features: { ...FEATURES, ...(modes && { compatibility: 3 }) },
       // Not Branding's CustomCss, which stock clients apply too.
       css: appConfig.branding.appCustomCss || null,
       community: appConfig.community.url,
