@@ -96,9 +96,17 @@ const fixtures = createServer(async (req, res) => {
         ? addon
         : 'unexpected stream target'
     );
-    if (barrier && addon === 'extra') {
-      barrier.started.resolve();
-      await barrier.promise;
+    const gate = barriers.get(addon);
+    if (gate) {
+      gate.started.resolve();
+      gate.response = res;
+      await gate.promise;
+    }
+    if (scenario === 'prefetch-empty' && addon === 'prime')
+      return send({ streams: [] });
+    if (scenario === 'prefetch-error' && addon === 'extra') {
+      res.writeHead(400).end('The addon could not serve this title');
+      return;
     }
     if (scenario === 'empty' && addon !== 'last') return send({ streams: [] });
     if (addon === 'extra')
@@ -113,10 +121,20 @@ const fixtures = createServer(async (req, res) => {
   }
   res.writeHead(404).end();
 });
-let barrier;
-export function holdExtra() {
-  barrier = { ...Promise.withResolvers(), started: Promise.withResolvers() };
-  return { started: barrier.started.promise, release: barrier.resolve };
+const barriers = new Map();
+// Resolve only after the actual HTTP request hits this addon. Keeping a
+// response open lets a test prove overlap without measuring elapsed times.
+export function holdAddon(addon) {
+  const gate = { ...Promise.withResolvers(), started: Promise.withResolvers() };
+  barriers.set(addon, gate);
+  return {
+    started: gate.started.promise,
+    isHeld: () => gate.response?.writable && !gate.response.destroyed,
+    release() {
+      barriers.delete(addon);
+      gate.resolve();
+    },
+  };
 }
 
 async function listen(server) {
@@ -231,7 +249,7 @@ export async function start() {
 }
 
 export async function stop() {
-  barrier?.resolve();
+  for (const gate of barriers.values()) gate.resolve();
   await browser?.close();
   fixtures.closeAllConnections();
   fixtures.close();
@@ -247,13 +265,20 @@ export async function stop() {
 }
 
 function conditionFor(scenario, id, condition) {
-  if (scenario === 'automatic') return 'true';
+  if (scenario === 'automatic' || scenario === 'prefetch') return 'true';
   if (scenario === 'empty' && id === 'extra') return 'false';
   if (scenario === 'episode' && id === 'last') return 'queryType == "movie"';
   return condition;
 }
 
 export async function createUser(scenario = 'normal', existing) {
+  const prefetch = scenario.startsWith('prefetch');
+  // The empty primary must still be the first *eligible* group, even if a
+  // series-only group precedes it in the saved movie search strategy.
+  const order =
+    scenario === 'prefetch-empty'
+      ? [groups[1], groups[0], ...groups.slice(2)]
+      : groups;
   const password = existing?.password ?? randomBytes(16).toString('hex');
   const r = await fetch(origin + '/api/v1/user', {
     method: existing ? 'PUT' : 'POST',
@@ -270,7 +295,9 @@ export async function createUser(scenario = 'normal', existing) {
       config: {
         sortCriteria: { global: [{ key: 'resolution', direction: 'desc' }] },
         formatter: { id: 'gdrive' },
-        ...(scenario === 'limited' && { resultLimits: { global: 1 } }),
+        ...(['limited', 'prefetch-empty'].includes(scenario) && {
+          resultLimits: { global: 1 },
+        }),
         ...(scenario === 'episode' && {
           excludedStreamExpressions: [
             { enabled: true, expression: "resolution(streams, '1080p')" },
@@ -291,7 +318,7 @@ export async function createUser(scenario = 'normal', existing) {
             name: id,
             manifestUrl:
               addonURL + '/' + scenario + '/' + id + '/manifest.json',
-            timeout: 10000,
+            timeout: prefetch ? 30000 : 10000,
           },
         })),
         ...(scenario === 'dynamic' && {
@@ -299,8 +326,9 @@ export async function createUser(scenario = 'normal', existing) {
         }),
         groups: {
           enabled: !['default', 'dynamic'].includes(scenario),
+          ...(prefetch && { prefetch: true }),
           behaviour: scenario === 'parallel' ? 'parallel' : 'sequential',
-          groupings: groups.map(([id, condition]) => ({
+          groupings: order.map(([id, condition]) => ({
             addons: [id],
             condition: conditionFor(scenario, id, condition),
           })),
@@ -314,6 +342,42 @@ export async function createUser(scenario = 'normal', existing) {
   });
   assert.ok(r.ok, 'Profile save HTTP ' + r.status);
   return { uuid: (await r.json()).data.uuid, password };
+}
+
+// A fresh Jellyfin login with no web session or warmed PlaybackInfo memo.
+export async function stockListing({ uuid, password }) {
+  const headers = { 'content-type': 'application/json' };
+  const request = async (path, body) => {
+    const response = await fetch(origin + '/jellyfin' + path, {
+      headers,
+      ...(body && { method: 'POST', body: JSON.stringify(body) }),
+    });
+    assert.ok(
+      response.ok,
+      'Stock-style ' +
+        path.split('?')[0].split('/').at(-1) +
+        ' failed, HTTP ' +
+        response.status
+    );
+    return response.json();
+  };
+  const auth = await request('/Users/AuthenticateByName', {
+    Username: uuid + '/Owner',
+    Pw: password,
+  });
+  headers['X-Emby-Token'] = auth.AccessToken;
+  const query = new URLSearchParams({
+    SearchTerm: movie.name,
+    IncludeItemTypes: 'Movie',
+    Recursive: 'true',
+  });
+  const { Items } = await request('/Items?' + query);
+  assert.equal(Items[0].Name, movie.name);
+  // Use the newly issued custom item ID immediately. This must work even
+  // before the server's deferred database flush, including with Redis.
+  return request('/Items/' + Items[0].Id + '/PlaybackInfo', {
+    UserId: auth.User.Id,
+  });
 }
 
 export const playback = (page) =>

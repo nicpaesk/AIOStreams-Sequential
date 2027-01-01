@@ -7,7 +7,8 @@ import {
   calls,
   openPicker,
   createUser,
-  holdExtra,
+  holdAddon,
+  stockListing,
   playback,
 } from './sequential-fixture.mjs';
 
@@ -56,6 +57,7 @@ async function action({ page, next }, token, status = 200) {
 }
 
 async function manual() {
+  calls.length = 0;
   const user = await createUser();
   const owner = await openPicker(user);
   const { page, post, body, next } = owner;
@@ -94,7 +96,7 @@ async function manual() {
     'stock-style listing, unauthenticated and malformed continuation requests'
   );
 
-  const hold = holdExtra();
+  const hold = holdAddon('extra');
   const advanced = action(owner, first);
   let duplicate;
   try {
@@ -212,6 +214,146 @@ async function manual() {
   );
 }
 
+function prefetched(body, next, skipFirst = false) {
+  assert.equal(body.AIOStreamsGroups?.prefetch, true);
+  return groupState(body, next, [
+    ...(skipFirst ? ['ineligible', 'automatic'] : ['automatic', 'ineligible']),
+    next === 3 ? 'hidden' : 'manual',
+    next ? 'hidden' : 'manual',
+  ]);
+}
+
+function oneCallPerAddon() {
+  assert.deepEqual([...calls].sort(), ['extra', 'last', 'prime']);
+}
+
+async function prefetch() {
+  calls.length = 0;
+  const stock = await stockListing(await createUser('prefetch-stock'));
+  assert.equal(stock.AIOStreamsGroups, undefined);
+  assert.equal(stock.MediaSources.length, 1);
+  assertCalls('prime');
+  pass(
+    'cold stock-style lookup follows sequential conditions with prefetch enabled'
+  );
+
+  calls.length = 0;
+  const user = await createUser('prefetch');
+  const primary = holdAddon('prime');
+  const hidden = holdAddon('extra');
+  const final = holdAddon('last');
+  const opening = openPicker(user);
+  try {
+    // All conditions are true. No request can use any other addon's
+    // response to decide whether to start because all three are blocked.
+    await Promise.race([
+      Promise.all([primary.started, hidden.started, final.started]),
+      opening.then(() =>
+        assert.fail('The picker opened before all addons started')
+      ),
+    ]);
+    assert.ok(primary.isHeld() && hidden.isHeld() && final.isHeld());
+    oneCallPerAddon();
+    final.release();
+    primary.release();
+    const picker = await opening;
+    const { page, body, next, post } = picker;
+    const first = prefetched(body, 3);
+    await visible(picker, 'prime 1080p');
+    await next.waitFor();
+    assert.equal(await next.getAttribute('aria-label'), 'Show more');
+    await page.locator('[data-name=group-details]').click();
+    const panel = page.locator('[data-ui=versions-groups]');
+    await panel.getByText('Shown first', { exact: true }).waitFor();
+    await panel.getByText('Hidden', { exact: true }).nth(1).waitFor();
+    assert.equal(
+      await panel.locator('[role=status]').innerText(),
+      '2 groups hidden'
+    );
+    assert.ok(hidden.isHeld(), 'A hidden addon delayed the first list');
+    assert.equal(body.MediaSources.length, 1);
+    oneCallPerAddon();
+    pass(
+      'all eligible groups start together, only primary visible even when every condition passes'
+    );
+
+    const steps = [];
+    page.on('request', (r) => {
+      if (new URL(r.url()).pathname.endsWith('/PlaybackInfo'))
+        steps.push(r.postDataJSON()?.NextGroup);
+    });
+    const sent = page.waitForRequest(
+      (r) =>
+        new URL(r.url()).pathname.endsWith('/PlaybackInfo') &&
+        r.postDataJSON()?.NextGroup === first
+    );
+    const reveal = action(picker, first);
+    await Promise.race([
+      Promise.all([
+        sent,
+        page.locator('[data-name=search-next-group][aria-busy=true]').waitFor(),
+        panel.getByText('Waiting for results…', { exact: true }).waitFor(),
+      ]),
+      reveal.then(() => assert.fail('A pending group was skipped')),
+    ]);
+    await visible(picker, 'prime 1080p');
+    assert.ok(hidden.isHeld());
+    assert.ok(await next.isDisabled());
+    oneCallPerAddon();
+    hidden.release();
+    const after = await reveal;
+    const second = prefetched(after, 4);
+    await visible(picker, 'extra 2160p', 'prime 1080p');
+    assert.equal(after.MediaSources.length, 2);
+    assert.ok(steps.length === 1 && steps[0] === first);
+    await panel.getByText('Shown on request', { exact: true }).waitFor();
+    assert.equal(await panel.getByText('Hidden', { exact: true }).count(), 1);
+    assert.ok((await post(step(first))).AIOStreamsGroups.token === second);
+    oneCallPerAddon();
+    pass(
+      'Show more waits for a pending group, skips no groups, filters and deduplicates without re-fetching'
+    );
+
+    const last = await action(picker, second);
+    prefetched(last, undefined);
+    await next.waitFor({ state: 'hidden' });
+    await visible(picker, 'extra 2160p', 'prime 1080p', 'last 720p');
+    await panel.getByText('All groups shown', { exact: true }).waitFor();
+    assert.ok(steps.length === 2 && steps[1] === second);
+    oneCallPerAddon();
+    await page.close();
+    pass('a second click reveals only the final group and removes Show more');
+  } finally {
+    primary.release();
+    hidden.release();
+    final.release();
+  }
+
+  for (const scenario of ['prefetch-empty', 'prefetch-error']) {
+    calls.length = 0;
+    const picker = await openPicker(await createUser(scenario));
+    const { body, next, page } = picker;
+    const empty = scenario === 'prefetch-empty';
+    const first = prefetched(body, 3, empty);
+    if (empty) await visible(picker);
+    else await visible(picker, 'prime 1080p');
+    const after = await action(picker, first);
+    const second = prefetched(after, 4, empty);
+    await visible(picker, empty ? 'extra 2160p' : 'prime 1080p');
+    prefetched(await action(picker, second), undefined, empty);
+    await next.waitFor({ state: 'hidden' });
+    if (empty) await visible(picker, 'extra 2160p');
+    else await visible(picker, 'prime 1080p', 'last 720p');
+    oneCallPerAddon();
+    await page.close();
+    pass(
+      empty
+        ? 'empty primary still needs a click and the global limit applies on every reveal'
+        : 'an addon error keeps previous streams and does not skip the next reveal'
+    );
+  }
+}
+
 async function edgeCases() {
   for (const scenario of [
     'episode',
@@ -279,13 +421,14 @@ async function edgeCases() {
       pass('no manual search in ' + scenario + ' mode');
     }
     await next.waitFor({ state: 'hidden' });
-    assert.deepEqual([...calls].sort(), ['extra', 'last', 'prime']);
+    oneCallPerAddon();
     await page.close();
   }
 }
 
 try {
   await start();
+  await prefetch();
   await manual();
   await edgeCases();
 } finally {
