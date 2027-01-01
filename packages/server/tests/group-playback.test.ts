@@ -3,6 +3,7 @@ import {
   SettingsRepository,
   settingsStore,
   type StreamLookupOptions,
+  type GroupPrefetch,
   type SequentialSnapshot,
   type UserData,
 } from '@aiostreams/core';
@@ -11,6 +12,12 @@ import {
   resolvePlayback,
   savePlaybackUpdate,
 } from '../src/routes/jellyfin/resolve.js';
+import {
+  discardGroupSearch,
+  keepGroupSearch,
+  prefetchGroups,
+  resumeGroupSearch,
+} from '../src/routes/jellyfin/groups.js';
 
 beforeAll(async () => {
   vi.spyOn(SettingsRepository, 'getAll').mockResolvedValue([]);
@@ -116,4 +123,80 @@ test('an expired continuation never starts an automatic search', async () => {
     name: 'StaleGroupError',
   });
   expect(calls).toHaveLength(1);
+});
+
+const emptyGroup = {
+  streams: [],
+  errors: [],
+  statistics: [],
+  dispositions: [],
+  totalTime: 123,
+};
+
+test('a consumed final step also stops replaying when the search expires', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { query, calls } = fixture('tt0000016');
+  const first = await query();
+  const step = first!.groups!.token!;
+  const last = await query(step);
+  expect(last?.groups?.remaining).toBe(0);
+  vi.setSystemTime(Date.now() + 601_000);
+  await expect(query(step)).rejects.toMatchObject({ name: 'StaleGroupError' });
+  expect(calls).toHaveLength(2);
+});
+
+test('only a private snapshot carries hidden handles and advance removes only the consumed one', async () => {
+  const { query, ctx } = fixture('tt0000014');
+  const memo = (await query())!;
+  const store = prefetchGroups();
+  const a = await store.start(Promise.resolve(emptyGroup));
+  const b = await store.start(Promise.resolve(emptyGroup));
+  const { expiresAt } = store;
+  const state = {
+    scope: 'test',
+    trace: [],
+    nextGroup: 2,
+    remaining: 2,
+    prefetch: { expiresAt, tickets: { 2: a, 3: b } },
+  };
+  await keepGroupSearch(memo, ctx.scope(), state);
+  expect(memo.groups?.prefetch).toBe(true);
+  expect(memo.groups?.expiresAt).toBe(expiresAt);
+  expect(JSON.stringify(memo.groups)).not.toContain('hidden:');
+  const step = await resumeGroupSearch(memo, ctx.scope(), memo.groups!.token!);
+  expect(step).toEqual(state);
+  await expect(store.read(a)).resolves.toEqual(emptyGroup);
+  await discardGroupSearch(memo, ctx.scope(), step);
+  await expect(store.read(a)).rejects.toMatchObject({
+    name: 'StaleGroupError',
+  });
+  await expect(store.read(b)).resolves.toEqual(emptyGroup);
+  // A refresh discards all outstanding tickets, finished or pending.
+  await keepGroupSearch(memo, ctx.scope(), state);
+  await discardGroupSearch(memo, ctx.scope());
+  await expect(store.read(b)).rejects.toMatchObject({
+    name: 'StaleGroupError',
+  });
+});
+
+test('a late reply cannot revive a search abandoned during prefetch', async () => {
+  const { query, ctx } = fixture('tt0000015');
+  const memo = (await query())!;
+  const store = prefetchGroups();
+  const pending =
+    Promise.withResolvers<Awaited<ReturnType<GroupPrefetch['read']>>>();
+  const id = await store.start(pending.promise);
+  await keepGroupSearch(memo, ctx.scope(), {
+    scope: 'test',
+    trace: [],
+    nextGroup: 2,
+    remaining: 1,
+    prefetch: { expiresAt: store.expiresAt, tickets: { 2: id } },
+  });
+  await discardGroupSearch(memo, ctx.scope());
+  pending.resolve(emptyGroup);
+  await new Promise((resolve) => setImmediate(resolve));
+  await expect(store.read(id)).rejects.toMatchObject({
+    name: 'StaleGroupError',
+  });
 });

@@ -10,6 +10,7 @@ import type { AIOStreamsContext } from '../main/types.js';
 import { GroupConditionEvaluator } from '../parser/streamExpression.js';
 import { StreamContext } from './context.js';
 import { StaleGroupError, type SequentialSnapshot } from './fetcher.js';
+import type { GroupPrefetch } from './sequential.js';
 
 before(async () => {
   mock.method(SettingsRepository, 'getVersion', async () => 0);
@@ -88,7 +89,8 @@ function fixture(t: TestContext, conditions: string[]) {
     previous?: SequentialSnapshot,
     refresh = false,
     capture = true,
-    id = 'fixture'
+    id = 'fixture',
+    prefetch?: GroupPrefetch
   ) {
     const ctx = {
       userData: user,
@@ -101,7 +103,8 @@ function fixture(t: TestContext, conditions: string[]) {
       context,
       previous,
       refresh,
-      capture
+      capture,
+      prefetch
     );
     const processed = await processStreams(ctx, result.streams, context);
     return {
@@ -112,6 +115,83 @@ function fixture(t: TestContext, conditions: string[]) {
   }
   return { calls, addons, user, run, failed, empty, filename };
 }
+
+function groupStore(): GroupPrefetch {
+  const pending = new Map<string, Parameters<GroupPrefetch['start']>[0]>();
+  return {
+    expiresAt: Date.now() + 600_000,
+    async start(work) {
+      const ticket = String(pending.size);
+      pending.set(ticket, work);
+      return ticket;
+    },
+    async read(ticket) {
+      const work = pending.get(ticket);
+      if (!work) throw new StaleGroupError();
+      return JSON.parse(JSON.stringify(await work));
+    },
+  };
+}
+
+test('prefetch requires opt-in and a picker, not just automatic sequential conditions', async (t) => {
+  const f = fixture(t, ['true', 'false', 'true']);
+  const store = groupStore();
+  await f.run(undefined, false, true, 'fixture', store);
+  f.user.groups!.prefetch = true;
+  await f.run();
+  await f.run(undefined, false, false, 'fixture', store);
+  assert.deepEqual(f.calls, ['A', 'A', 'A']);
+});
+
+test('hidden replies are kept out of results, errors and filter statistics until requested', async (t) => {
+  const f = fixture(t, ['true', 'true', 'false', 'true']);
+  f.user.groups!.prefetch = true;
+  f.failed.add('B');
+  f.user.excludedResolutions = ['1080p'];
+  const store = groupStore();
+  const run = (step?: SequentialSnapshot) =>
+    f.run(step, false, true, 'fixture', store);
+  const initial = await run();
+  assert.deepEqual(f.calls, ['A', 'B', 'C', 'D']);
+  assert.deepEqual(initial.ids, ['A']);
+  assert.deepEqual(
+    initial.sequential?.trace.map((r) => r.status),
+    ['automatic', 'hidden', 'hidden', 'hidden']
+  );
+  assert.equal(initial.errors.length, 0);
+  assert.equal(initial.sequential?.state?.dispositions.length, 1);
+  assert.equal(initial.sequential?.state?.streams.length, 1);
+  const b = await run(initial.sequential);
+  assert.equal(b.errors.length, 1);
+  assert.equal(b.sequential?.nextGroup, 3);
+  assert.deepEqual(initial.stats, b.stats);
+  const c = await run(b.sequential);
+  assert.notDeepEqual(c.stats, initial.stats);
+  assert.deepEqual(c.ids, ['A']);
+  assert.equal(c.sequential?.nextGroup, 4);
+  const d = await run(c.sequential);
+  assert.equal(d.sequential?.remaining, 0);
+  assert.deepEqual(f.calls, ['A', 'B', 'C', 'D']);
+});
+
+test('an expired or lost hidden batch never reissues the provider request', async (t) => {
+  const f = fixture(t, ['true', 'true']);
+  f.user.groups!.prefetch = true;
+  const store = groupStore();
+  const first = await f.run(undefined, true, true, 'fixture', store);
+  const step = first.sequential!;
+  await assert.rejects(f.run(step), StaleGroupError);
+  await assert.rejects(
+    f.run(step, false, true, 'fixture', groupStore()),
+    StaleGroupError
+  );
+  step.prefetch!.expiresAt = Date.now() - 1;
+  await assert.rejects(
+    f.run(step, false, true, 'fixture', store),
+    StaleGroupError
+  );
+  assert.deepEqual(f.calls, ['A*', 'B*']);
+});
 
 test('rejects invalid conditional branches for each media type and result state', async () => {
   for (const type of ['movie', 'series', 'anime.movie', 'anime.series']) {

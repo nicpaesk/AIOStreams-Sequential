@@ -481,6 +481,13 @@ async function buildContext(
     return (ownerEngine ??= configFor(ownerVariants).then(engineOf));
   };
   const userId = profileUserId(uuid, profile.id);
+  // Keep the app's manually revealed list separate from automatic lookups by
+  // stock clients. Named versions and play-state updates use the same scope.
+  const groupScope =
+    finalUserData.groups?.prefetch &&
+    (bodyOf(req).AllVersions === true || req.get('X-AIOStreams-Client'))
+      ? userId + '|picker'
+      : userId;
   const watch = watchScopeOf(uuid, profile);
   return {
     uuid,
@@ -519,7 +526,7 @@ async function buildContext(
       (scope ??= memoScope(
         finalUserData,
         sequentialEnabled(finalUserData)
-          ? `${loaded.version}|${userId}`
+          ? `${loaded.version}|${groupScope}`
           : loaded.version
       )),
   };

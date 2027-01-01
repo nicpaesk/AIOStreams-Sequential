@@ -18,8 +18,10 @@ import type {
 import type { ServiceWrapServiceTiming } from './serviceWrapper.js';
 import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 import type { SequentialSnapshot } from '../streams/fetcher.js';
+import type { GroupPrefetch } from '../streams/sequential.js';
 
 export interface StreamLookupOptions {
+  prefetch?: GroupPrefetch;
   refresh?: boolean;
   previous?: SequentialSnapshot;
   /** Internal state is never serialized in a public streams response. */

@@ -145,12 +145,21 @@ include `AIOStreamsGroups`, even when `MediaSources` has no playable results.
 groups, the batch count and elapsed milliseconds. `nextGroup` and `remaining`
 identify the next applicable group and how many are left.
 
+When `AIOStreamsGroups.prefetch` is true, the requests for all eligible groups
+started together. Display **Show more** in place of **Search next group**.
+Only the first applicable group is initially visible. Each `hidden` row can
+already be complete or still be running. Never infer readiness from the order
+of these rows. The same `NextGroup` request waits for the next group if needed,
+then returns the combined list without asking its addons a second time.
+Hidden streams, errors and private cache handles stay on the server.
+
 Offer expansion only with a live `token`. Post it as `NextGroup` to the same
 item's `PlaybackInfo` with the same playback capabilities and no `Refresh`,
 `MediaSourceId` or playback flag. Replace the list on success. A repeat of the
 most recently consumed step returns that step's list. A stale token returns
 409 and the app can offer a new search. The server keeps a private candidate
 snapshot for up to ten minutes per step (`expiresAt` in Unix milliseconds).
+Prefetched groups share a single ten-minute window from the start of the search.
 Scopes include the profile, configuration, item and episode. An eviction or
 changed plan can invalidate the token earlier. Clients must treat it as opaque.
 

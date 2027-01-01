@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import { sequentialEnabled } from './groups.js';
 import {
   allSourcesOf,
   chooseReleaseFile,
@@ -139,7 +140,11 @@ async function locate(
   }
   // Sequential search scopes also include the active profile.
   const scope =
-    opts.bySession && session?.scope && session.uuid === ctx.uuid
+    opts.bySession &&
+    session?.scope &&
+    session.uuid === ctx.uuid &&
+    (session.profile ?? '') === (ctx.profile.id ?? '') &&
+    session.itemId === playedId
       ? session.scope
       : ctx.scope();
   const memo = await resolveByItem(ctx.uuid, scope, playedId).then(
@@ -160,12 +165,20 @@ const EMPTY_MEMO_REUSE_MS = 30_000;
 async function ensureMemo(
   loc: Located,
   /* `current` reruns a memo past its reuse window, `force` any memo. */
-  opts: { current?: boolean; force?: boolean; all?: boolean } = {}
+  opts: {
+    current?: boolean;
+    force?: boolean;
+    all?: boolean;
+    prefetch?: boolean;
+  } = {}
 ): Promise<PlaybackMemo | null> {
   const { memo, descriptor } = loc;
   const resolvable = descriptor.k === 'movie' || descriptor.k === 'episode';
   const rerun =
-    resolvable && (opts.force || (opts.current && memo && !isMemoFresh(memo)));
+    resolvable &&
+    (opts.force ||
+      (opts.current && memo && !isMemoFresh(memo)) ||
+      (opts.prefetch && memo?.groups && !memo.groups.prefetch));
   if (!rerun) {
     if (memo && playableSources(memo.sources).length) return memo;
     if (!resolvable) return null;
@@ -175,6 +188,7 @@ async function ensureMemo(
     force: true,
     all: opts.all,
     refresh: opts.force,
+    prefetch: opts.prefetch,
   });
 }
 
@@ -184,18 +198,28 @@ async function ensureMemo(
  */
 async function versionsFor(
   req: Request,
-  loc: Located
+  loc: Located,
+  listing: boolean
 ): Promise<{
   memo: PlaybackMemo | null;
   sources: MediaSourceRecord[];
   all: boolean;
 }> {
   const all = bodyOf(req).AllVersions === true;
+  const prefetch =
+    listing &&
+    all &&
+    loc.ctx.userData.groups?.prefetch === true &&
+    sequentialEnabled(loc.ctx.userData);
   const step = bodyOf(req).NextGroup;
   let memo =
     typeof step === 'string'
-      ? await resolvePlayback(loc.ctx, loc.descriptor, { nextGroup: step, all })
-      : await ensureMemo(loc, { ...listingOptions(req, loc), all });
+      ? await resolvePlayback(loc.ctx, loc.descriptor, {
+          nextGroup: step,
+          all,
+          prefetch,
+        })
+      : await ensureMemo(loc, { ...listingOptions(req, loc), all, prefetch });
   if (!memo || !all) return { memo, sources: memo?.sources ?? [], all };
   // A version the memo has plays without a new search.
   const named = loc.requestedMsid;
@@ -205,8 +229,11 @@ async function versionsFor(
   if (!every) {
     if (step) throw new StaleGroupError();
     memo =
-      (await resolvePlayback(loc.ctx, loc.descriptor, { force: true, all })) ??
-      memo;
+      (await resolvePlayback(loc.ctx, loc.descriptor, {
+        force: true,
+        all,
+        prefetch,
+      })) ?? memo;
     every = await allSourcesOf(memo);
   }
   return { memo, sources: every ?? memo.sources, all };
@@ -328,15 +355,13 @@ async function playbackInfo(req: Request, res: Response) {
   }
   let result: Awaited<ReturnType<typeof versionsFor>>;
   try {
-    result = await versionsFor(req, loc);
+    result = await versionsFor(req, loc, listing);
   } catch (error) {
     if (!(error instanceof StaleGroupError)) throw error;
-    res
-      .status(409)
-      .json({
-        Message:
-          'This search has changed or expired. Search again to start over.',
-      });
+    res.status(409).json({
+      Message:
+        'This search has changed or expired. Search again to start over.',
+    });
     return;
   }
   const { memo, sources: versions, all } = result;

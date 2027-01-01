@@ -43,6 +43,7 @@ import type { JellyfinRequestContext } from './context.js';
 import {
   discardGroupSearch,
   keepGroupSearch,
+  prefetchGroups,
   resumeGroupSearch,
   sequentialEnabled,
 } from './groups.js';
@@ -212,6 +213,7 @@ export async function resolvePlayback(
     all?: boolean;
     nextGroup?: string;
     refresh?: boolean;
+    prefetch?: boolean;
   } = {}
 ): Promise<PlaybackMemo | null> {
   const itemId = encodeItemId(d);
@@ -234,6 +236,8 @@ export async function resolvePlayback(
       ? await resolveByItem(ctx.uuid, scope, itemId)
       : before;
     if (step && current && current.lastGroupStep === digest) {
+      if ((current.groups?.expiresAt ?? 0) <= Date.now())
+        throw new StaleGroupError();
       resolved = current;
       return true;
     }
@@ -248,16 +252,20 @@ export async function resolvePlayback(
       every,
       previous,
       step,
-      opts.refresh
+      opts.refresh,
+      opts.prefetch
     );
-    if (resolved && current?.groups) await discardGroupSearch(current, scope);
+    if (resolved && current?.groups)
+      await discardGroupSearch(current, scope, previous);
     return true;
   };
   const perGroup = appConfig.userLimits.timeouts.maxTimeout;
   // Include all sequential waits and a processing allowance. A waiter must
   // never race the owner by independently resolving after a timeout.
   const groups =
-    sequential && !step ? (ctx.userData.groups?.groupings?.length ?? 1) : 1;
+    sequential && !step && !opts.prefetch
+      ? (ctx.userData.groups?.groupings?.length ?? 1)
+      : 1;
   const wait = perGroup * groups + 30_000;
   try {
     const { cached } = await DistributedLock.getInstance().withLock(
@@ -314,7 +322,8 @@ async function resolveUncached(
   everyVersion: boolean,
   previous?: SequentialSnapshot,
   step?: string,
-  refresh = false
+  refresh = false,
+  prefetch = false
 ): Promise<PlaybackMemo | null> {
   const target = await playTargetFor(ctx, d);
   if (!target && step) throw new StaleGroupError();
@@ -342,6 +351,7 @@ async function resolveUncached(
     : await engine.getStreams(target.videoId, target.type, false, {
         previous,
         refresh,
+        prefetch: prefetch ? prefetchGroups() : undefined,
         capture: sequentialEnabled(ctx.userData)
           ? (state) => {
               snapshot = state;

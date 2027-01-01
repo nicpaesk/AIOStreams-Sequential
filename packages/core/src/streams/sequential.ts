@@ -21,7 +21,13 @@ export interface GroupTrace {
   group: number;
   addons: string[];
   status:
-    'automatic' | 'manual' | 'ineligible' | 'stopped' | 'pending' | 'invalid';
+    | 'automatic'
+    | 'manual'
+    | 'ineligible'
+    | 'stopped'
+    | 'pending'
+    | 'invalid'
+    | 'hidden';
   count?: number;
   elapsedMs?: number;
 }
@@ -34,6 +40,7 @@ interface BatchResults {
 
 function awaitingFetch(entry: GroupTrace) {
   return (
+    entry.status === 'hidden' ||
     entry.status === 'pending' ||
     entry.status === 'stopped' ||
     entry.status === 'invalid'
@@ -63,15 +70,26 @@ function mapAddons<A, B>(
   };
 }
 
-/** Private server data. Only nextGroup, remaining and trace may go to a client. */
+type StoredBatch = Omit<BatchResults, 'streams'> & {
+  streams: StreamWithAddon<AddonRef>[];
+  dispositions: (Omit<AddonDispositionInfo, 'addon'> & { addon: AddonRef })[];
+};
+
+/** Only the version picker supplies temporary storage for speculative replies. */
+export interface GroupPrefetch {
+  expiresAt: number;
+  start(work: Promise<StoredBatch & { totalTime: number }>): Promise<string>;
+  read(ticket: string): Promise<StoredBatch & { totalTime: number }>;
+}
+
+/** Private server data. Never send the tickets or candidate lists to a client. */
 export interface SequentialSnapshot {
   scope: string;
   nextGroup?: number;
   remaining: number;
   trace: GroupTrace[];
-  state?: Omit<BatchResults, 'streams'> & {
-    streams: StreamWithAddon<AddonRef>[];
-    dispositions: (Omit<AddonDispositionInfo, 'addon'> & { addon: AddonRef })[];
+  prefetch?: { expiresAt: number; tickets: Record<number, string> };
+  state?: StoredBatch & {
     filter: ReturnType<StreamFilter['snapshotBatches']>;
   };
 }
@@ -98,9 +116,14 @@ interface SequentialRequest {
   groups: ReturnType<typeof planGroups>;
   filter: StreamFilter;
   dispositions: AddonDispositionMap;
-  fetchBatch: (
-    addons: Addon[]
+  loadBatch: (
+    addons: Addon[],
+    outcomes: AddonDispositionMap
   ) => Promise<BatchResults & { totalTime: number }>;
+  processBatch: (
+    batch: BatchResults & { totalTime: number }
+  ) => Promise<BatchResults & { totalTime: number }>;
+  prefetch?: GroupPrefetch;
   previous?: SequentialSnapshot;
   capture: boolean;
 }
@@ -157,16 +180,58 @@ export async function fetchSequential(
     groups,
     filter,
     dispositions,
-    fetchBatch,
+    loadBatch,
+    processBatch,
     previous,
     capture,
   } = request;
   const scope = capture || previous ? scopeOf(request) : '';
   const plan = groups.flatMap((group) => group.addons);
+  const store =
+    capture && userData.groups?.prefetch ? request.prefetch : undefined;
+  if (previous && !!previous.prefetch !== !!store) throw new StaleGroupError();
+  const hidden = store
+    ? {
+        expiresAt: previous?.prefetch?.expiresAt ?? store.expiresAt,
+        tickets: { ...previous?.prefetch?.tickets },
+      }
+    : undefined;
+  const key = (addon: Addon) => addon.instanceId ?? addon.manifestUrl;
+  const indices = new Map(plan.map((addon, i) => [key(addon), i]));
+  const reference = (addon: Addon): AddonRef => [
+    indices.get(key(addon))!,
+    addon.name,
+  ];
+  const storeBatch = (
+    batch: BatchResults,
+    outcomes: AddonDispositionMap
+  ): StoredBatch => ({
+    ...batch,
+    streams: batch.streams.map((s) => mapAddons(s, reference)),
+    dispositions: [...outcomes.values()]
+      .filter((info) => info.disposition !== 'not_started')
+      .map((info) => ({ ...info, addon: reference(info.addon) })),
+  });
+  const restore = ([index, name]: AddonRef): Addon => {
+    const addon = plan[index];
+    if (!addon) throw new StaleGroupError();
+    return name === addon.name ? addon : { ...addon, name };
+  };
+  const restoreBatch = (batch: StoredBatch): BatchResults => {
+    for (const info of batch.dispositions) {
+      const addon = restore(info.addon);
+      dispositions.set(addon.manifestUrl, { ...info, addon });
+    }
+    return {
+      streams: batch.streams.map((s) => mapAddons(s, restore)),
+      errors: batch.errors,
+      statistics: batch.statistics,
+    };
+  };
   const trace: GroupTrace[] = groups.map(({ addons }, i) => ({
     group: i + 1,
     addons: addons.map((a) => a.name),
-    status: addons.length ? 'pending' : 'ineligible',
+    status: !addons.length ? 'ineligible' : hidden ? 'hidden' : 'pending',
   }));
   const result: BatchResults = { streams: [], errors: [], statistics: [] };
   let start = 0;
@@ -179,31 +244,47 @@ export async function fetchSequential(
       previous.nextGroup !== remaining[0]?.group ||
       previous.remaining !== remaining.length ||
       previous.trace.length !== groups.length ||
-      trace[previous.nextGroup - 1]?.status !== 'pending'
+      trace[previous.nextGroup - 1]?.status !== (hidden ? 'hidden' : 'pending')
     ) {
       throw new StaleGroupError();
     }
     start = previous.nextGroup - 1;
     const saved = structuredClone(previous.state);
-    const restore = ([index, name]: AddonRef): Addon => {
-      const addon = plan[index];
-      if (!addon) throw new StaleGroupError();
-      return name === addon.name ? addon : { ...addon, name };
-    };
     for (let i = 0; i < start; i++)
       trace[i] = structuredClone(previous.trace[i]);
     filter.restoreBatches(saved.filter);
     // Re-check the live release blocklist before reusing prior batches.
-    result.streams = await filter.filterBlocklisted(
-      saved.streams.map((s) => mapAddons(s, restore))
-    );
-    result.errors = saved.errors;
-    result.statistics = saved.statistics;
-    for (const info of saved.dispositions) {
-      const addon = restore(info.addon);
-      dispositions.set(addon.manifestUrl, { ...info, addon });
-    }
+    Object.assign(result, restoreBatch(saved));
+    result.streams = await filter.filterBlocklisted(result.streams);
   }
+
+  // Start all HTTP requests together. Only the visible batch can mutate filter
+  // counters or feed media lookups, service wrapping, ranking and failover.
+  const nextBatch = async (index: number) => {
+    const group = index + 1;
+    if (!store || !hidden) return loadBatch(groups[index].addons, dispositions);
+    if (previous) {
+      const ticket = hidden.tickets[group];
+      if (!ticket || hidden.expiresAt <= Date.now())
+        throw new StaleGroupError();
+      const saved = await store.read(ticket);
+      delete hidden.tickets[group];
+      return { ...restoreBatch(saved), totalTime: saved.totalTime };
+    }
+    const first = loadBatch(groups[index].addons, dispositions);
+    const queued = groups.slice(index + 1).map(async ({ addons }, offset) => {
+      if (!addons.length) return;
+      const outcomes: AddonDispositionMap = new Map();
+      const work = loadBatch(addons, outcomes).then((batch) => ({
+        ...storeBatch(batch, outcomes),
+        totalTime: batch.totalTime,
+      }));
+      hidden.tickets[group + 1 + offset] = await store.start(work);
+    });
+    // Wait only for the storage handles, never for a hidden response.
+    const [batch] = await Promise.all([first, ...queued]);
+    return batch;
+  };
 
   let previousStreams: ParsedStream[] = [];
   let previousTime = 0;
@@ -212,7 +293,7 @@ export async function fetchSequential(
     const { addons, condition } = groups[i];
     const entry = trace[i];
     if (!addons.length) continue;
-    if (!previous && i > 0) {
+    if (!previous && !hidden && i > 0) {
       try {
         const inputs = await conditionInputs(
           request,
@@ -243,7 +324,7 @@ export async function fetchSequential(
       }
     }
 
-    const batch = await fetchBatch(addons);
+    const batch = await processBatch(await nextBatch(i));
     entry.status = previous ? 'manual' : 'automatic';
     entry.count = batch.streams.length;
     entry.elapsedMs = batch.totalTime;
@@ -254,13 +335,14 @@ export async function fetchSequential(
     previousTime = batch.totalTime;
     totalTime += batch.totalTime;
     // A user action consumes exactly one applicable group, even on empty/error.
-    if (previous) break;
+    if (previous || hidden) break;
   }
 
   if (!capture) return result;
   const remaining = trace.filter(awaitingFetch);
   const sequential: SequentialSnapshot = {
     scope,
+    prefetch: hidden,
     nextGroup: remaining[0]?.group,
     remaining: remaining.length,
     trace,
@@ -268,18 +350,8 @@ export async function fetchSequential(
   if (remaining.length) {
     // The final pipeline mutates streams. Save independent pre-pipeline data
     // and never append to a previous snapshot (a retry may still use it).
-    const key = (addon: Addon) => addon.instanceId ?? addon.manifestUrl;
-    const indices = new Map(plan.map((addon, i) => [key(addon), i]));
-    const reference = (addon: Addon): AddonRef => [
-      indices.get(key(addon))!,
-      addon.name,
-    ];
     sequential.state = structuredClone({
-      ...result,
-      streams: result.streams.map((s) => mapAddons(s, reference)),
-      dispositions: [...dispositions.values()]
-        .filter((info) => info.disposition !== 'not_started')
-        .map((info) => ({ ...info, addon: reference(info.addon) })),
+      ...storeBatch(result, dispositions),
       filter: filter.snapshotBatches(),
     });
   }

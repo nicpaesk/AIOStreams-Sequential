@@ -19,6 +19,7 @@ import {
   fetchSequential,
   planGroups,
   StaleGroupError,
+  type GroupPrefetch,
   type SequentialSnapshot,
 } from './sequential.js';
 import {
@@ -85,7 +86,8 @@ class StreamFetcher {
     context: StreamContext,
     previous?: SequentialSnapshot,
     refresh = false,
-    capture = true
+    capture = true,
+    prefetch?: GroupPrefetch
   ): Promise<{
     sequential?: SequentialSnapshot;
     streams: ParsedStream[];
@@ -169,7 +171,7 @@ class StreamFetcher {
     });
 
     // Helper function to fetch streams from an addon and log summary
-    const fetchFromAddon = async (addon: Addon) => {
+    const fetchFromAddon = async (addon: Addon, outcomes = dispositions) => {
       const start = Date.now();
 
       try {
@@ -194,7 +196,7 @@ class StreamFetcher {
         // Mark as merged optimistically — the dynamic path will downgrade to
         // `cut_off` for addons that completed after the exit condition fired
         // (their results are discarded from `finalStreams`).
-        dispositions.set(addon.manifestUrl, {
+        outcomes.set(addon.manifestUrl, {
           addon,
           disposition: 'merged',
           rawCount: usableStreams.length,
@@ -250,7 +252,7 @@ class StreamFetcher {
         };
         const { error_kind } = classifyAddonError('stream', error);
         const took = Date.now() - start;
-        dispositions.set(addon.manifestUrl, {
+        outcomes.set(addon.manifestUrl, {
           addon,
           disposition: 'error',
           rawCount: 0,
@@ -272,9 +274,14 @@ class StreamFetcher {
     };
 
     // Helper function to fetch from a group of addons and track time
-    const fetchAndProcessAddons = async (addons: Addon[]) => {
+    const loadBatch = async (
+      addons: Addon[],
+      outcomes: AddonDispositionMap
+    ) => {
       const groupStart = Date.now();
-      const results = await Promise.all(addons.map(fetchFromAddon));
+      const results = await Promise.all(
+        addons.map((addon) => fetchFromAddon(addon, outcomes))
+      );
 
       const groupStreams = results.flatMap((r) => r.streams);
       const groupErrors = results.flatMap((r) => r.errors);
@@ -282,6 +289,19 @@ class StreamFetcher {
         .flatMap((r) => r.statistic)
         .filter((s) => s !== undefined);
 
+      return {
+        streams: groupStreams,
+        errors: groupErrors,
+        statistics: groupStatistics,
+        totalTime: Date.now() - groupStart,
+      };
+    };
+
+    const processBatch = async (
+      batch: Awaited<ReturnType<typeof loadBatch>>
+    ) => {
+      const groupStart = Date.now();
+      const { streams: groupStreams } = batch;
       const seeders = applyLiveSeeders(groupStreams);
 
       // Run SeaDex precompute BEFORE filter so seadex() works in Included SEL
@@ -305,17 +325,19 @@ class StreamFetcher {
       // Run preferred matching AFTER filter
       await this.precompute.precomputePreferred(filteredStreams, context);
 
+      const totalTime = batch.totalTime + (Date.now() - groupStart);
       logger.debug(
-        { count: filteredStreams.length, took: Date.now() - groupStart },
+        { count: filteredStreams.length, took: totalTime },
         'group fetch complete'
       );
       return {
-        totalTime: Date.now() - groupStart,
+        ...batch,
+        totalTime,
         streams: filteredStreams,
-        statistics: groupStatistics,
-        errors: groupErrors,
       };
     };
+    const fetchAndProcessAddons = async (addons: Addon[]) =>
+      processBatch(await loadBatch(addons, dispositions));
 
     // If groups are configured, handle group-based fetching
     if (strategy === 'dynamic') {
@@ -628,7 +650,9 @@ class StreamFetcher {
           groups: groupings,
           filter: this.filter,
           dispositions,
-          fetchBatch: fetchAndProcessAddons,
+          loadBatch,
+          processBatch,
+          prefetch,
           previous,
           capture,
         });

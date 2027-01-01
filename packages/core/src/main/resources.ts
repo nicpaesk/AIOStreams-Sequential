@@ -788,7 +788,8 @@ export async function getStreams(
     context,
     lookup.previous,
     lookup.refresh,
-    !!lookup.capture
+    !!lookup.capture,
+    lookup.prefetch
   );
   if (sequential) lookup.capture?.(sequential);
   const fetchMs = Date.now() - fetchStart;

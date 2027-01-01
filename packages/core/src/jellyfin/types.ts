@@ -126,6 +126,7 @@ export interface PlaySupport {
 
 /** Only this summary is sent to the picker. Candidates stay on the server. */
 export interface PlaybackGroups {
+  prefetch?: boolean;
   trace: GroupTrace[];
   nextGroup?: number;
   remaining: number;
