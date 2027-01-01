@@ -3,8 +3,15 @@ import { before, mock, test } from 'node:test';
 import '../index.js';
 import { settingsStore } from '../config/index.js';
 import { SettingsRepository } from '../db/repositories/settings.js';
-import type { MetaPreview } from '../db/schemas.js';
+import {
+  MetaPreviewSchema,
+  type Addon,
+  type MetaPreview,
+} from '../db/schemas.js';
 import type { AIOStreams } from '../main/index.js';
+import { withQualifiedCollection } from '../main/catalog.js';
+import { Wrapper } from '../main/wrapper.js';
+import { Cache } from '../utils/cache.js';
 import { buildContentItem, type Catalog } from './dto.js';
 import {
   collectionMembers,
@@ -104,11 +111,23 @@ test('a source with a required genre stays off Home and is never probed unfilter
     if (extras === 'genre=rare&skip=1') return [{ ...movie, id: 'unseen' }];
     return [];
   });
-  const meta = {
-    collection: {
-      sources: [{ type: 'movie', catalogId: source.id, genre: 'rare' }],
-    },
-  };
+  const meta = withQualifiedCollection(
+    { addons: [], manifests: {} },
+    'list',
+    MetaPreviewSchema.parse({
+      ...card,
+      collection: {
+        sources: [
+          {
+            type: 'movie',
+            catalogId: 'members',
+            genre: 'rare',
+            containsCollections: false,
+          },
+        ],
+      },
+    })
+  );
   deepStrictEqual(exposedCatalogs(engine), []);
   const children = await collectionMembers(engine, meta, {
     startIndex: 0,
@@ -126,4 +145,184 @@ test('a source with a required genre stays off Home and is never probed unfilter
   });
   deepStrictEqual(calls, ['genre=rare', 'genre=rare&skip=1']);
   strictEqual(page.items[0]?.id, 'unseen');
+});
+
+const scoped = {
+  collection: {
+    sources: [{ type: 'movie', catalogId: source.id, genre: 'rare' }],
+  },
+};
+
+test('a genre-only source can contain a child collection after the first page', async () => {
+  const calls: (string | undefined)[] = [];
+  const engine = catalogs((_id, extras) => {
+    calls.push(extras);
+    if (extras === 'genre=rare') return [movie];
+    if (extras === 'genre=rare&skip=1') return [card];
+    return [];
+  });
+  const opts = {
+    startIndex: 0,
+    limit: 1,
+    collectionsOnly: true,
+    select: (items: MetaPreview[]) => items.filter((m) => m.collection),
+  };
+  const bad = {
+    collection: { sources: [{ type: 'movie', catalogId: source.id }] },
+  };
+  for (const collectionsOnly of [true, false]) {
+    const empty = await collectionMembers(engine, bad, {
+      ...opts,
+      collectionsOnly,
+    });
+    deepStrictEqual(empty.items, []);
+  }
+  deepStrictEqual(calls, []);
+  const nested = await collectionMembers(engine, scoped, opts);
+  deepStrictEqual(nested.items, [card]);
+  deepStrictEqual(calls, ['genre=rare', 'genre=rare&skip=1']);
+});
+
+test('mixed search reserves slots for late shows and collections in the same addon reads', async () => {
+  const feeds = Array.from({ length: 4 }, (_, n) => ({
+    ...search,
+    id: 'feed' + n,
+  }));
+  const calls: string[] = [];
+  const engine = catalogs((id) => {
+    calls.push(id);
+    const films = Array.from({ length: 40 }, (_, n) => ({
+      ...movie,
+      id: id + '-' + n,
+    }));
+    return id === 'feed0' ? [...films, series, card] : films;
+  });
+  engine.getCatalogs = () => feeds;
+  const query = (limit: number) =>
+    searchCatalogs(
+      engine,
+      'query',
+      limit,
+      ['movie', 'series'],
+      undefined,
+      new Set(['movie', 'series', 'boxset'])
+    );
+  const result = await query(144);
+  deepStrictEqual(
+    calls.sort(),
+    feeds.map((c) => c.id)
+  );
+  strictEqual(result.length, 144);
+  strictEqual(result.includes(card), true);
+  strictEqual(result.includes(series), true);
+  deepStrictEqual(await query(3), result.slice(0, 3));
+});
+
+test('all three result rows keep 48 distinct items when available', async () => {
+  const engine = catalogs(() =>
+    [movie, series, card].flatMap((base) =>
+      Array.from({ length: 80 }, (_, i) => ({ ...base, id: base.id + i }))
+    )
+  );
+  const result = await searchCatalogs(
+    engine,
+    'query',
+    144,
+    ['movie', 'series'],
+    undefined,
+    new Set(['movie', 'series', 'boxset'])
+  );
+  for (const base of [movie, series, card]) {
+    const row = result.filter((item) => item.id.startsWith(base.id));
+    deepStrictEqual(
+      row.map((entry) => entry.id),
+      Array.from({ length: 48 }, (_, i) => base.id + i)
+    );
+  }
+});
+
+const films = Array.from({ length: 100 }, (_, i) => ({
+  ...movie,
+  id: String(i + 1),
+}));
+const pages = catalogs((_id, extras) => {
+  const skip = Number(new URLSearchParams(extras).get('skip'));
+  return films.slice(skip, skip + 20);
+});
+
+function unplayed(key: string, startIndex: number, played: boolean) {
+  return {
+    cursorKey: key,
+    startIndex,
+    limit: startIndex ? 60 : 20,
+    select: (items: MetaPreview[]) =>
+      items.filter((entry) => !played || entry.id !== '1'),
+  };
+}
+
+test('a refreshed watch filter replaces every old offset after watch and unwatch', async () => {
+  for (const played of [false, true, false]) {
+    const read = (start: number) =>
+      collectionMembers(pages, scoped, unplayed('unseen', start, played));
+    const first = await read(0);
+    const rest = await read(20);
+    const start = played ? 1 : 0;
+    deepStrictEqual(
+      [...first.items, ...rest.items],
+      films.slice(start, start + 80)
+    );
+  }
+});
+
+test('a late response from an earlier walk cannot restore stale watch offsets', async () => {
+  const running = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const key = 'concurrent';
+  await collectionMembers(pages, scoped, unplayed(key, 0, false));
+  const pending = collectionMembers(pages, scoped, {
+    ...unplayed(key, 20, false),
+    select: async (items) => {
+      if (items.length) {
+        running.resolve();
+        await resume.promise;
+      }
+      return items;
+    },
+  });
+  await running.promise;
+  const fresh = await collectionMembers(pages, scoped, unplayed(key, 0, true));
+  resume.resolve();
+  await pending;
+  const rest = await collectionMembers(pages, scoped, unplayed(key, 20, true));
+  deepStrictEqual([...fresh.items, ...rest.items], films.slice(1, 81));
+});
+
+test('no-store catalogs retry immediately and a complete response is cached', async (t) => {
+  const wrapper = new Wrapper({
+    name: 'Search',
+    manifestUrl: 'https://example.invalid/manifest.json',
+    timeout: 5000,
+    preset: { type: 'custom', options: {} },
+  } as Addon);
+  let calls = 0;
+  t.mock.method(wrapper, 'makeRequest', async () => {
+    calls++;
+    return calls === 1
+      ? Response.json(
+          { metas: [movie] },
+          { headers: { 'cache-control': 'private, No-Store' } }
+        )
+      : Response.json({ metas: [movie, card] });
+  });
+  const read = () => wrapper.getCatalog('movie', 'search', 'search=test');
+  const cached = () =>
+    Cache.getInstance('catalog').get(
+      'https://example.invalid/catalog/movie/search/search=test.json'
+    );
+  deepStrictEqual(await read(), [movie]);
+  strictEqual(await cached(), undefined);
+  deepStrictEqual(await read(), [movie, card]);
+  deepStrictEqual(await cached(), [movie, card]);
+  deepStrictEqual(await read(), [movie, card]);
+  strictEqual(calls, 2);
 });

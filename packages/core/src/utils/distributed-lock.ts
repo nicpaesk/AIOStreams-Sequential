@@ -22,6 +22,8 @@ export interface LockOptions {
   ttl?: number;
   retryInterval?: number;
   type?: 'memory' | 'sql' | 'redis' | 'file';
+  /** Whether a completed memory lock may replay its answer to later requests. */
+  retainResult?: () => boolean;
   lockDir?: string; // Required for file-based locks
 }
 
@@ -382,10 +384,13 @@ export class DistributedLock {
 
         throw e;
       } finally {
-        setTimeout(() => {
+        const release = () => {
+          if (this.memoryLocks.get(key) !== lock) return;
           logger.debug(`Releasing memory lock for key: ${key}`);
           this.memoryLocks.delete(key);
-        }, 2000);
+        };
+        if (options.retainResult?.() === false) release();
+        else setTimeout(release, 2000);
       }
 
       return { result, cached: false };

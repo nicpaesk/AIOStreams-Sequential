@@ -45,15 +45,19 @@ watch state. Use `items` for a short fixed list and `sources` for anything long 
 
 ### Sources
 
-| Field       | Meaning                                                                                                             |
-| ----------- | ------------------------------------------------------------------------------------------------------------------- |
-| `type`      | Required. The catalog's `type` in its manifest.                                                                     |
-| `catalogId` | Required. The catalog's `id` in its manifest.                                                                       |
-| `genre`     | A genre to filter the catalog by. The catalog must declare a `genre` extra.                                         |
-| `addonId`   | Another addon's manifest `id` or URL. Omit it for your own addon. A source whose addon is not installed is skipped. |
-| `name`      | What the source's row or tab is called. The catalog's name when absent, with its `genre` after it.                  |
+| Field                 | Meaning                                                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `type`                | Required. The catalog's `type` in its manifest.                                                                     |
+| `catalogId`           | Required. The catalog's `id` in its manifest.                                                                       |
+| `genre`               | A genre to filter the catalog by. The catalog must declare a `genre` extra.                                         |
+| `containsCollections` | Set to `false` for a source containing titles only. Set to `true` if it can list nested collections.                |
+| `addonId`             | Another addon's manifest `id` or URL. Omit it for your own addon. A source whose addon is not installed is skipped. |
+| `name`                | What the source's row or tab is called. The catalog's name when absent, with its `genre` after it.                  |
 
 A catalog does not need to be shown anywhere to be a source.
+For a source that requires a genre and has no default, supply the genre on the source.
+The server reads only that genre. Setting `containsCollections: false` saves a separate
+scan for nested collections when opening a movie-only list.
 
 ## Layout
 
@@ -102,6 +106,15 @@ the active profile's history across pages.
 For an on-demand list, reuse one source catalog with a required `genre` extra and no preset options.
 Set the source's `genre` on each collection and support `skip` for paging. Without a default genre
 the source stays out of the media server's libraries, and opening a card leaves Home unchanged.
+
+A mixed search reads one page per addon catalog and shares the available slots among movies,
+shows and collections. When a provider is temporarily unavailable, an addon can return a partial
+catalog with the HTTP header `Cache-Control: no-store` to let the next request retry it.
+Other responses follow the configured catalog cache lifetime. A change behind the same URL
+may therefore take up to the configured lifetime to appear (five minutes by default).
+
+Watch filters run while reading each source, within the server's raw catalog limit.
+Films beyond that limit may be absent even if few films match the filter.
 
 ## Art
 

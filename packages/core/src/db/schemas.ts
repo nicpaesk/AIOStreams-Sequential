@@ -1648,6 +1648,8 @@ const CollectionSchema = z.object({
         type: z.string(),
         catalogId: z.string(),
         genre: z.string().nullish(),
+        /** Whether this source can return nested collections. */
+        containsCollections: z.boolean().nullish(),
         name: z.string().nullish(),
       })
     )

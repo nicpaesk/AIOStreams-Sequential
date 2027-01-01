@@ -702,9 +702,10 @@ export class Wrapper {
     }
 
     const controller = new AbortController();
+    let doCache = true;
     const processRequest = async () => {
       const result = await requestFn(controller.signal);
-      const doCache = shouldCache ? shouldCache(result) : true;
+      doCache = shouldCache ? shouldCache(result) : true;
       // bypass cache only skips retrieving from cache, it still caches the result
       if (cacher && doCache) {
         await cacher.set(cacheKey, result, cacheTtl);
@@ -721,6 +722,7 @@ export class Wrapper {
         timeout,
         ttl: maxRequestDuration + 1000,
         type: requestLockType(),
+        retainResult: resourceName === 'catalog' ? () => doCache : undefined,
       })
       .then(({ result }) => result);
 
@@ -791,22 +793,29 @@ export class Wrapper {
       'fetching resource'
     );
 
+    let cacheable = true;
     const requestFn = async (signal: AbortSignal): Promise<T> => {
       const timeout = doBackground
         ? (appConfig.resources.background.timeout ??
           appConfig.userLimits.timeouts.maxTimeout)
         : this.addon.timeout;
-      const res = await makeRequest(url, {
+      const res = await this.makeRequest(url, {
         timeout,
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-        headers: this.addon.headers,
-        forwardIp: this.addon.ip,
       });
 
       if (!res.ok) {
         throw new Error(await failureOf(res));
       }
 
+      // An addon can return useful partial results while a provider is down.
+      // Do not hold such a page for the full configured catalog lifetime.
+      if (resource === 'catalog') {
+        cacheable = !res.headers
+          .get('cache-control')
+          ?.split(',')
+          .some((directive) => directive.trim().toLowerCase() === 'no-store');
+      }
       const data: unknown = await res.json();
       return validator(data);
     };
@@ -821,7 +830,8 @@ export class Wrapper {
         cacheKey: effectiveCacheKey,
         cacheTtl,
         shouldCache: (data: T) =>
-          resource !== 'stream' || (Array.isArray(data) && data.length > 0),
+          cacheable &&
+          (resource !== 'stream' || (Array.isArray(data) && data.length > 0)),
       });
       const count = this.resultCountOf(data);
       track({

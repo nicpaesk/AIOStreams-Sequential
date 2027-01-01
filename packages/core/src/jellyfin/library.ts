@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import pLimit, { type LimitFunction } from 'p-limit';
 import { config as appConfig } from '../config/index.js';
 import type { Meta, MetaPreview, UserData } from '../db/schemas.js';
@@ -110,8 +111,24 @@ const walkTrailCache = Cache.getInstance<string, WalkTrail>(
   'jellyfin-catalog-trail',
   5000
 );
+const walkIds = Cache.getInstance<string, string>(
+  'jellyfin-catalog-walk',
+  5000
+);
 /* Matches the catalog cache default, so a trail never outlives its pages. */
 const WALK_TRAIL_TTL = 300;
+
+/**
+ * A refresh may have a different set of matching titles, especially after
+ * editing watch history. Start a new walk before the first fetch. Late pages
+ * can then write only to their old trails, even across server processes.
+ */
+async function beginWalk(key: string, startIndex: number) {
+  if (startIndex > 0) return walkIds.get(key).catch(() => undefined);
+  const id = randomUUID();
+  await walkIds.set(key, id, WALK_TRAIL_TTL, true).catch(() => undefined);
+  return id;
+}
 
 /** Skip pages fetched at once once the page size is known. */
 const WALK_CONCURRENCY = 4;
@@ -236,6 +253,26 @@ export function buildExtras(
  * entries that survive `select`.
  */
 export async function getCatalogPage(
+  engine: AIOStreams,
+  catalog: Catalog,
+  opts: CatalogPageOptions
+): Promise<CatalogPage> {
+  if (!opts.cursorKey || !supportsExtra(catalog, 'skip'))
+    return walkCatalogPage(engine, catalog, opts);
+  const key = JSON.stringify([
+    'catalog',
+    opts.cursorKey,
+    catalogKey(catalog),
+    opts.genre,
+    opts.search,
+  ]);
+  return walkCatalogPage(engine, catalog, {
+    ...opts,
+    cursorKey: await beginWalk(key, opts.startIndex),
+  });
+}
+
+async function walkCatalogPage(
   engine: AIOStreams,
   catalog: Catalog,
   opts: CatalogPageOptions
@@ -385,7 +422,7 @@ export async function getCatalogPage(
 
   const done = exhausted || capped;
   const total = done ? Math.min(offset, cap) : offset + opts.limit;
-  if (cursorKey && marks.length)
+  if (cursorKey && marks.length && !opts.signal?.aborted)
     await saveTrail(cursorKey, { keys: seenKeys, marks, done });
   return { items: out, total, hasMore: !done, keys: seenKeys };
 }
@@ -468,6 +505,18 @@ export async function collectionMembers(
   meta: Pick<Meta, 'collection'>,
   opts: MemberOptions
 ): Promise<CatalogPage> {
+  const sources = meta.collection?.sources ?? [];
+  // Even a source first reached on a later page belongs to this same walk.
+  const walk =
+    opts.cursorKey && sources.length
+      ? {
+          ...opts,
+          cursorKey: await beginWalk(
+            'collection|' + opts.cursorKey,
+            opts.startIndex
+          ),
+        }
+      : opts;
   const seen = new Set<string>();
   const listed = ((meta.collection?.items ?? []) as MetaPreview[]).filter(
     (entry) => {
@@ -478,7 +527,6 @@ export async function collectionMembers(
     }
   );
   const kept = opts.select ? await opts.select(listed) : listed;
-  const sources = meta.collection?.sources ?? [];
   const merge = meta.collection?.merge;
   const page =
     (merge === 'interleaved' || merge === 'alternating') &&
@@ -489,9 +537,9 @@ export async function collectionMembers(
           kept,
           seen,
           merge === 'alternating' ? ALTERNATE_RUN : 1,
-          opts
+          walk
         )
-      : await membersInTurn(engine, sources, kept, seen, opts);
+      : await membersInTurn(engine, sources, kept, seen, walk);
   if (!meta.collection?.shuffle) return page;
   const held = Math.floor(Date.now() / SHUFFLE_HOLD_MS);
   return {
@@ -514,6 +562,21 @@ async function sourceCatalog(
   // A repeated source adds nothing and would share the first one's cursor.
   if (!catalog || walked.has(key)) return null;
   walked.add(key);
+  // An unbrowsable source has no view evidence. Only a supplied genre can
+  // satisfy a required extra here. Read the actual scoped pages in that case.
+  const scoped = !isBrowsable(catalog);
+  if (
+    scoped &&
+    (catalog.extra ?? []).some(
+      (e) =>
+        e.isRequired &&
+        (e.name !== 'genre' || !source.genre || source.genre === 'None')
+    )
+  )
+    return null;
+  if (opts.collectionsOnly && source.containsCollections != null)
+    return source.containsCollections ? catalog : null;
+  if (scoped) return catalog;
   const narrowed =
     !!opts.kinds &&
     !(opts.kinds.includes('movie') && opts.kinds.includes('series'));
@@ -554,7 +617,7 @@ async function membersInTurn(
     const catalog = await sourceCatalog(engine, source, walked, opts);
     if (!catalog) continue;
     const start = Math.max(0, opts.startIndex - offset);
-    const page = await getCatalogPage(engine, catalog, {
+    const page = await walkCatalogPage(engine, catalog, {
       startIndex: start,
       limit: Math.max(0, want - offset - start),
       genre: source.genre ?? undefined,
@@ -617,7 +680,7 @@ async function mixedMembers(
   const share = () =>
     Math.max(run, Math.ceil((target - out.length) / lanes.length));
   const read = async (lane: Lane, count: number) => {
-    const page = await getCatalogPage(engine, lane.catalog, {
+    const page = await walkCatalogPage(engine, lane.catalog, {
       startIndex: lane.items.length,
       limit: count,
       genre: lane.genre,
@@ -976,9 +1039,7 @@ async function catalogKinds(
   catalog: Catalog
 ): Promise<ContentKind[] | undefined> {
   const userData = engine.getUserData();
-  // A collection may supply a required extra that has no library default.
-  // Never probe its source with an invalid, unfiltered request.
-  if (isBrowsable(catalog) && !(await cachedEvidence(userData, catalog)))
+  if (!(await cachedEvidence(userData, catalog)))
     await sniffEntryTypes(
       engine,
       userData,
@@ -1015,18 +1076,24 @@ export async function searchCatalogs(
           types.some((t) => wanted.has(sniffedKind(t, evidence[i]!.leaves)))
         );
       });
-  return searchEach(engine, catalogs, term, limit, (item) => {
-    const kind = entryKind(item, leafEvidence);
-    if (wanted && !wanted.has(kind)) return false;
-    // Collections and movies share a search kind. Apply the more specific
-    // Jellyfin type before the limit, or one can fill the other's whole row.
-    const type = contentItemType(
+  const typeOf = (item: MetaPreview, kind = entryKind(item, leafEvidence)) =>
+    contentItemType(
       item.type,
       !!item.collection,
       kind === 'movie'
-    );
-    return !itemTypes || itemTypes.has(type.toLowerCase());
-  });
+    ).toLowerCase();
+  return searchEach(
+    engine,
+    catalogs,
+    term,
+    limit,
+    (item) => {
+      const kind = entryKind(item, leafEvidence);
+      if (wanted && !wanted.has(kind)) return false;
+      return !itemTypes || itemTypes.has(typeOf(item, kind));
+    },
+    itemTypes?.has('boxset') && itemTypes.size > 1 ? typeOf : undefined
+  );
 }
 
 export function searchPersonCatalogs(
@@ -1044,12 +1111,25 @@ export function searchPersonCatalogs(
   );
 }
 
+function* interleave(lists: MetaPreview[][]) {
+  for (let rank = 0; ; rank++) {
+    let drained = true;
+    for (const list of lists) {
+      if (rank >= list.length) continue;
+      drained = false;
+      yield list[rank];
+    }
+    if (drained) return;
+  }
+}
+
 async function searchEach(
   engine: AIOStreams,
   catalogs: Catalog[],
   term: string,
   limit: number,
-  keep: (item: MetaPreview) => boolean = () => true
+  keep: (item: MetaPreview) => boolean = () => true,
+  rowOf?: (item: MetaPreview) => string
 ): Promise<MetaPreview[]> {
   if (!catalogs.length) return [];
   /*
@@ -1063,7 +1143,8 @@ async function searchEach(
       pool(() =>
         getCatalogPage(engine, c, {
           startIndex: 0,
-          limit,
+          // A scarce type may first appear after the combined result limit.
+          limit: rowOf ? Infinity : limit,
           search: term,
           select: (items) => items.filter(keep),
           singlePage: true,
@@ -1076,19 +1157,26 @@ async function searchEach(
   );
   const seen = new Set<string>();
   const out: MetaPreview[] = [];
-  for (let rank = 0; out.length < limit; rank++) {
-    let drained = true;
-    for (const list of lists) {
-      if (rank >= list.length) continue;
-      drained = false;
-      const item = list[rank];
-      const key = `${item.type}|${item.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+  const rows = new Map<string, MetaPreview[]>();
+  for (const item of interleave(lists)) {
+    const key = `${item.type}|${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!rowOf) {
       out.push(item);
       if (out.length >= limit) break;
+      continue;
     }
-    if (drained) break;
+    const type = rowOf(item);
+    const row = rows.get(type) ?? [];
+    if (row.length < limit) row.push(item);
+    rows.set(type, row);
+  }
+  // Give each requested row an equal share. Empty slots pass to the others,
+  // and a larger limit extends the same ordering for clients using StartIndex.
+  for (const item of interleave([...rows.values()])) {
+    out.push(item);
+    if (out.length >= limit) break;
   }
   return out;
 }
