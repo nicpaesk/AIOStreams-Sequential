@@ -253,13 +253,20 @@ function conditionFor(scenario, id, condition) {
   return condition;
 }
 
-export async function createUser(scenario = 'normal') {
-  const password = randomBytes(16).toString('hex');
+export async function createUser(scenario = 'normal', existing) {
+  const password = existing?.password ?? randomBytes(16).toString('hex');
   const r = await fetch(origin + '/api/v1/user', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    method: existing ? 'PUT' : 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(existing && {
+        authorization:
+          'Basic ' +
+          Buffer.from(existing.uuid + ':' + password).toString('base64'),
+      }),
+    },
     body: JSON.stringify({
-      password,
+      ...(!existing && { password }),
       config: {
         sortCriteria: { global: [{ key: 'resolution', direction: 'desc' }] },
         formatter: { id: 'gdrive' },
@@ -287,8 +294,11 @@ export async function createUser(scenario = 'normal') {
             timeout: 10000,
           },
         })),
+        ...(scenario === 'dynamic' && {
+          dynamicAddonFetching: { enabled: true, condition: 'false' },
+        }),
         groups: {
-          enabled: scenario !== 'default',
+          enabled: !['default', 'dynamic'].includes(scenario),
           behaviour: scenario === 'parallel' ? 'parallel' : 'sequential',
           groupings: groups.map(([id, condition]) => ({
             addons: [id],
@@ -302,7 +312,7 @@ export async function createUser(scenario = 'normal') {
       },
     }),
   });
-  assert.ok(r.ok, 'Profile creation HTTP ' + r.status);
+  assert.ok(r.ok, 'Profile save HTTP ' + r.status);
   return { uuid: (await r.json()).data.uuid, password };
 }
 

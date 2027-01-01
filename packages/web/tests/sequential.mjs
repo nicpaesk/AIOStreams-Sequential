@@ -188,12 +188,27 @@ async function manual() {
   await action(owner, renewed, 409);
   await next.waitFor({ state: 'hidden' });
   await visible(owner, 'prime 1080p');
-  await action(owner);
+  const restarted = await action(owner);
   await next.waitFor();
   assertCalls('prime', 'extra', 'prime', 'prime');
-  await page.close();
   pass(
     'external refresh invalidates the open picker, preserves results and recovers via Search again'
+  );
+
+  calls.length = 0;
+  await createUser('limited', user);
+  await action(owner, restarted.AIOStreamsGroups.token, 409);
+  await next.waitFor({ state: 'hidden' });
+  await visible(owner, 'prime 1080p');
+  assertCalls();
+  const changed = await action(owner);
+  await next.waitFor();
+  await action(owner, changed.AIOStreamsGroups.token);
+  await visible(owner, 'extra 2160p');
+  assertCalls('prime', 'extra');
+  await page.close();
+  pass(
+    'changing a saved configuration invalidates the open step and applies the new limit after refresh'
   );
 }
 
@@ -204,6 +219,7 @@ async function edgeCases() {
     'limited',
     'automatic',
     'parallel',
+    'dynamic',
     'default',
   ]) {
     calls.length = 0;
@@ -256,7 +272,7 @@ async function edgeCases() {
         await visible(picker, 'extra 2160p', 'prime 1080p', 'last 720p');
       } else {
         assert.equal(body.AIOStreamsGroups, undefined);
-        if (scenario === 'default')
+        if (scenario !== 'parallel')
           await visible(picker, 'extra 2160p', 'prime 1080p', 'last 720p');
         else await visible(picker, 'prime 1080p');
       }
