@@ -161,6 +161,8 @@ export interface PlannedSkip {
 
 /** A player the page drives; the shared player hook does the rest. */
 export interface PlayerEngine {
+  /** Uses the browser's own decoders. */
+  htmlVideo?: boolean;
   load(file: EngineFile): void;
   close(): void;
   setPaused(paused: boolean): void;

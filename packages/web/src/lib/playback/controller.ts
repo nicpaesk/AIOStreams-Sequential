@@ -49,6 +49,7 @@ export interface PlayerState {
   /** Positive shows subtitles later. */
   subtitleDelayMs: number;
   error: string | null;
+  decodeFailure?: boolean;
   reconnecting?: boolean;
   /** The sound goes out undecoded, which a change of speed can't stretch. */
   passthrough?: boolean;
@@ -95,6 +96,12 @@ export type SyncStatus = 'hand' | 'synced' | 'retimed' | 'unmatched' | 'speed';
 
 /** One set of controls over whichever player the page runs in. */
 export interface PlayerController {
+  htmlVideo?: boolean;
+  fixPlayback?: {
+    options: Track[];
+    active: string | null;
+    run(id: string): void;
+  };
   state: PlayerState;
   playhead: Playhead;
   audioTracks: Track[];
@@ -181,6 +188,11 @@ export interface QueuedItem {
 }
 
 export interface PlayerOptions {
+  resumeTracks?: {
+    audio?: string | null;
+    subtitle?: string | null;
+    rate: number;
+  };
   client: JellyfinClient;
   item: BaseItemDto;
   source: SourceInfo;

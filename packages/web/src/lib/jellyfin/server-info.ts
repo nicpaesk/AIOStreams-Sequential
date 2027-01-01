@@ -18,6 +18,7 @@ export type Feature =
   | 'fillers'
   | 'parties'
   | 'reports'
+  | 'compatibility'
   | 'clientHints';
 
 /** What a server's public info says about it. */

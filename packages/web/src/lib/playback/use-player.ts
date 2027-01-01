@@ -223,7 +223,13 @@ export function usePlayer(
   };
   const restart = () => {
     setRetry(undefined);
-    patch({ error: null, started: false, loaded: false, waiting: true });
+    patch({
+      error: null,
+      decodeFailure: false,
+      started: false,
+      loaded: false,
+      waiting: true,
+    });
   };
 
   // Reopening keeps the last picture and the controls up, unlike a restart.
@@ -253,6 +259,7 @@ export function usePlayer(
   });
 
   const settingsPick = React.useRef<string | null>(null);
+  const resumed = React.useRef(false);
   const pickTracks = (subtitleOnly = false) => {
     const { tracks, audio, subtitle } = live.current;
     const shown = shownSubtitle(tracks, subtitle, timing.retimed);
@@ -274,7 +281,12 @@ export function usePlayer(
     active.current.setSubtitles(servers);
     const { loaded, tracks, subtitle } = live.current;
     const shown = shownSubtitle(tracks, subtitle, timing.retimed);
-    if (loaded && shown === settingsPick.current) pickTracks(true);
+    if (
+      loaded &&
+      shown === settingsPick.current &&
+      latest.current.resumeTracks?.subtitle !== null
+    )
+      pickTracks(true);
   });
   React.useEffect(() => {
     if (laterSubtitles?.length) addLater.current();
@@ -322,6 +334,22 @@ export function usePlayer(
           if (kept.audio) setAudio(kept.audio);
           return setSubtitle(kept.subtitle);
         }
+        const resume = latest.current.resumeTracks;
+        if (resume && !resumed.current) {
+          resumed.current = true;
+          if (resume.rate !== 1) engine.setRate?.(resume.rate);
+          const has = (id: string) =>
+            live.current.tracks.some((t) => t.id === id);
+          if (resume.audio && has(resume.audio)) setAudio(resume.audio);
+          const sub = resume.subtitle;
+          if (
+            sub === null ||
+            (sub &&
+              (has(sub) || latestServers.current.some((s) => s.id === sub)))
+          ) {
+            return setSubtitle(sub);
+          }
+        }
         return pickTracks();
       }
       case 'ended': {
@@ -350,7 +378,8 @@ export function usePlayer(
         return failover.failed(event.error, event.retry);
       }
       case 'unplayable': {
-        if (!chain[engineAt.current + 1]) return patch({ error: event.reason });
+        if (!chain[engineAt.current + 1])
+          return patch({ error: event.reason, decodeFailure: true });
         appLog(
           'info',
           `player: the next engine plays this version: ${event.reason}`
@@ -559,6 +588,7 @@ export function usePlayer(
   const subtitleTracks = tracks.filter((t) => t.type === 'subtitle');
   const { stats } = engine;
   return {
+    htmlVideo: engine.htmlVideo,
     state: { ...state, subtitle: shown },
     playhead,
     audioTracks: tracks.filter((t) => t.type === 'audio').map(asTrack),

@@ -148,6 +148,12 @@ import { usePartyPlayer } from '@/lib/party/playback';
 import { PartyLayer } from '@/features/party/party-layer';
 import { useRemotePlayer } from '@/features/remote/remote-target';
 import { indexForTrack } from '@/lib/remote/tracks';
+import {
+  manifest,
+  useRepair,
+  useRepairSession,
+  type Repair,
+} from '@/lib/playback/use-repair';
 import { useLatest } from '@/hooks/use-latest';
 import { openPartySheet } from '@/features/party/sheet-state';
 import { usePlaylistEdits, usePlaylistName } from '@/lib/playlists';
@@ -380,7 +386,7 @@ export function PlayerPage({
       {playing ? (
         <VersionPickerProvider>
           <Player
-            key={restart?.n}
+            key={playing.source.Id + ':' + (restart?.n ?? 0)}
             {...playing}
             startMs={restart?.at ?? startMs}
             playlist={playlist}
@@ -618,6 +624,7 @@ function Failure({
   item,
   source,
   onVersions,
+  fix,
   retry,
   zap,
 }: {
@@ -626,6 +633,7 @@ function Failure({
   item?: BaseItemDto;
   source?: SourceInfo;
   onVersions?: () => void;
+  fix?: PlayerController['fixPlayback'];
   retry?: { label: string; run(): void };
   zap?: Zap;
 }) {
@@ -649,6 +657,22 @@ function Failure({
         <p className="text-lg font-semibold [overflow-wrap:anywhere]">
           {message}
         </p>
+        {fix && (
+          <div className="flex flex-wrap justify-center gap-2">
+            {fix.options
+              .filter((o) => !o.id.startsWith('sub:') && o.id !== fix.active)
+              .map((o) => (
+                <Button
+                  key={o.id}
+                  intent="gray-outline"
+                  className="rounded-full"
+                  onClick={() => fix.run(o.id)}
+                >
+                  {o.label}
+                </Button>
+              ))}
+          </div>
+        )}
         <div className="flex flex-col justify-center gap-2 sm:flex-row">
           <Button
             intent="gray-outline"
@@ -857,7 +881,22 @@ function useShownSegments(
  * first frame; a player in its own window keeps it behind the controls that
  * drive it.
  */
-function Player({
+function Player(props: PlayerProps) {
+  const [repair, change] = useRepairSession();
+  return (
+    <Playback
+      {...props}
+      key={repair?.id ?? repair?.mode ?? 'direct'}
+      startMs={repair?.at ?? props.startMs}
+      repair={repair}
+      change={change}
+    />
+  );
+}
+
+function Playback({
+  repair,
+  change,
   item,
   source,
   playSessionId,
@@ -872,7 +911,7 @@ function Player({
   mini,
   onQuality,
   onReload,
-}: PlayerProps) {
+}: PlayerProps & { repair?: Repair; change(next: Repair): void }) {
   const { client, user } = useSession();
   const video = React.useRef<HTMLVideoElement>(null);
   const [hostPlayer] = React.useState(() => currentHost().player);
@@ -880,6 +919,16 @@ function Player({
   // A version the server converts plays its conversion; one the page's
   // engines can't read goes to it last.
   const [engines] = React.useState((): EngineFactory[] => {
+    if (repair?.id)
+      return [
+        hostPlayer ??
+          videoEngine(
+            video,
+            repair.mode.startsWith('sub:')
+              ? false
+              : directUrl(client, item.Id!, source)
+          ),
+      ];
     const page = () => videoEngine(video);
     if (local?.local || youTube || engine)
       return hostPlayer ? [hostPlayer] : pageEngines(video);
@@ -900,7 +949,9 @@ function Player({
   const { connect } = ended;
   const playlistItemId = usePartyBinding(item.Id!);
   // What the party plays opens paused, until the party starts it.
-  const [startPaused] = React.useState(() => !!playlistItemId);
+  const [startPaused] = React.useState(
+    () => repair?.paused ?? !!playlistItemId
+  );
   const inParty = !!useParty();
   const playForParty = usePlayForParty();
   const queued = usePartyNeighbours(playlistItemId);
@@ -970,10 +1021,19 @@ function Player({
   const own = usePlayer(engines, {
     client,
     item,
-    url: local?.local
-      ? local.local.video
-      : (youTube ?? engine?.url ?? directUrl(client, item.Id!, source)),
-    headers: local?.local ? undefined : requiredHeaders(source),
+    resumeTracks: repair
+      ? {
+          rate: repair.rate,
+          audio: repair.id ? undefined : repair.audioId,
+          subtitle: repair.mode.startsWith('sub:') ? null : repair.subtitleId,
+        }
+      : undefined,
+    url: repair?.id
+      ? client.url(manifest(repair.id))
+      : local?.local
+        ? local.local.video
+        : (youTube ?? engine?.url ?? directUrl(client, item.Id!, source)),
+    headers: local?.local || repair?.id ? undefined : requiredHeaders(source),
     subtitleUrl: local ? localSubtitle : undefined,
     laterSubtitles,
     source,
@@ -991,9 +1051,9 @@ function Player({
     },
     // A party plays one version for everyone.
     onLiveFailed: playlistItemId ? undefined : nextLiveVersion,
-    onFailover: playlistItemId ? undefined : nextVersion,
+    onFailover: playlistItemId || repair?.id ? undefined : nextVersion,
     stream: engine?.stream,
-    thumbnails: engine ? false : undefined,
+    thumbnails: engine || repair?.id ? false : undefined,
     prefs,
     subtitleStyle,
     launched,
@@ -1002,6 +1062,20 @@ function Player({
     pictures: fromServer.pictures,
   });
   const player = usePartyPlayer(own, playlistItemId);
+  const fixPlayback = useRepair(
+    item.Id!,
+    source,
+    player,
+    video,
+    !local?.local &&
+      !engine &&
+      !youTube &&
+      !launched &&
+      !inParty &&
+      !playlistItemId,
+    repair,
+    change
+  );
   close.current = player.close;
   const position = useLatest(() => player.playhead.positionMs);
   React.useEffect(
@@ -1033,7 +1107,12 @@ function Player({
         : undefined,
     [playlistItemId, playForParty, queued]
   );
-  const finish = useReporting(player, { item, source, playSessionId });
+  const finish = useReporting(
+    repair?.id
+      ? { ...player, state: { ...player.state, stream: { playSessionId } } }
+      : player,
+    { item, source, playSessionId }
+  );
   const next = useUpNextPrompt({
     item,
     source,
@@ -1066,7 +1145,7 @@ function Player({
           }
     );
   const queue = useQueue(item, next.playlist);
-  const controls = useShowTrackPicks(player, item, source);
+  const controls = { ...useShowTrackPicks(player, item, source), fixPlayback };
   // Here rather than in a view, so it skips in picture-in-picture too.
   const skipping = useSegmentSkip({
     items: segments,
@@ -1114,6 +1193,11 @@ function Player({
               source={source}
               message={t`Playback failed: ${failure}`}
               onVersions={switchVersion}
+              fix={
+                repair?.id || player.state.decodeFailure
+                  ? fixPlayback
+                  : undefined
+              }
               retry={player.retry}
               zap={zap}
             />

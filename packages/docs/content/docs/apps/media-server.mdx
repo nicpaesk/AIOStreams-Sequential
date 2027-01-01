@@ -27,9 +27,9 @@ Its settings are on the configure page: addresses, Quick Connect, versions and s
 - **Check the instance allows it.** It is on by default. If the buttons under **AIOStreams app → Setup** are greyed out, the instance owner has turned it off.
 
 <Callout type="info">
-  Streams are **played directly**, never transcoded. Your app has to be able to
-  play the file as it is, so a device that struggles with a format in other apps
-  will struggle here too. Picking another version usually helps.
+  The player tries the original file first. If your instance supports
+  [playback fixes](#playback-fixes), the AIOStreams app can help with
+  incompatible formats. You can always pick another version.
 </Callout>
 
 ## Profiles and PINs
@@ -154,7 +154,19 @@ The tracks a version starts on follow each profile's audio and subtitle language
 
 - **No streams found** is shown when your addons returned nothing playable and none of them reported why. When one did, its error is listed in place of it, the same message Stremio would show. Either is looked up again after a few minutes.
 - **Some streams never appear as versions.** Torrents and releases from the NNTP service have no link to play, so only the desktop and Android apps list them, with **Play torrent versions** or **Play usenet versions** on. A stream that needs custom request headers can only be played in an app through a proxy, set up under **Proxy** on the configure page, so without one it is left out.
-- **A version will not start.** Try another version. Because nothing is transcoded, a file your device cannot decode will not play.
+- **A version will not start.** Try another version or one of the available playback fixes.
+
+### Playback fixes
+
+The browser checks its own playback support while you browse. Hints beside versions are estimates. The player tries the original file first, including on an SDR screen or stereo speakers, where it may handle HDR and surround audio locally. Each device checks for itself. There is no setup test.
+
+On a supported instance, choose **Settings → Player → Playback compatibility**. **Automatic** can switch to stereo if the browser reports an unsupported audio codec, the server verifies a single matching track with H.264 video, and playback fails to decode or produces no decoded audio. **Manual fixes only** leaves that choice to you. **Off** disables these fixes on this device.
+
+**Fix playback** in the player offers options for this version. Try another container to keep both tracks unchanged, or fix the sound alone to keep the video. If colours look wrong, choose the HDR fix. Video conversion keeps the original resolution and may change visual quality. It can take substantial CPU time, especially at 4K. There is no mobile quality or bitrate preset.
+
+The player normally draws subtitles locally. For a known embedded track, a text fix adds plain WebVTT and can lose styling. A picture subtitle fix burns the selected track into the video for this play. Already hardcoded subtitles are part of the picture. **Restore original playback** switches back near the current position. For a text fix, change or turn off subtitles in the subtitle menu.
+
+Fixes are available for eligible on-demand sources that the instance can read safely, such as supported engine streams, TorBox and proxied files. Live TV, downloads, external players, watch parties and third-party Jellyfin clients keep their usual playback paths.
 
 ### Skipping intros and credits
 
@@ -246,10 +258,25 @@ What a tool can't get from AIOStreams:
 
 - **Addresses and locations.** AIOStreams does not record where anyone watches from, so rules built on IP addresses, such as account-sharing detection, have nothing to go on.
 - **Stopping a stream or sending a message.** Apps can't be controlled remotely.
-- **Transcoding and quality details.** Everything plays directly, and the stream details are not reported.
+- **Transcoding and quality details.** The app's compatibility fixes do not publish detailed encoder statistics.
 - **Every title.** Each library lists at most `JELLYFIN_MAX_CATALOG_ITEMS` titles, and episodes are listed per show, not per library.
 
 ## For instance owners
+
+### Enabling playback fixes
+
+This is opt-in. Set `COMPATIBILITY_FFMPEG` to an executable path and restart the server. Use a full FFmpeg build with libx264, AAC, zscale, tonemap, overlay, WebVTT and HLS. The Docker image includes ffprobe. Mount a matching static FFmpeg binary read-only in the container. For example, add these entries to the existing service and keep its other environment variables and volumes.
+
+```yaml
+environment:
+  COMPATIBILITY_FFMPEG: /usr/local/bin/ffmpeg
+volumes:
+  - ./ffmpeg:/usr/local/bin/ffmpeg:ro
+```
+
+The service needs a writable temporary directory. Each server process accepts up to two concurrent jobs, monitors a 512 MiB temporary window per job and expires jobs after two minutes without requests. Keep a play on one server process. Use HTTPS and keep the short-lived HLS links private. These links allow a native player to load segments without an authorization header. Leave the variable unset to disable the conversion endpoints.
+
+### General settings
 
 The media server, skip markers and watch-state sync are on by default. The settings are under **Dashboard → Settings → Media server** and **Watch State**; see [environment variables](/configuration/environment-variables) for all of them.
 

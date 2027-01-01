@@ -240,11 +240,21 @@ function frameFacts(output: FfprobeOutput): FrameFacts {
 export async function probeMediaInfo(
   path: string,
   url: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  localFileOnly = false
 ): Promise<MediaInfoRecord | undefined> {
+  const restrict = localFileOnly
+    ? [
+        '-protocol_whitelist',
+        'http,tcp',
+        '-format_whitelist',
+        'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,asf,flv,ogg',
+      ]
+    : [];
   const output = await run(
     path,
     [
+      ...restrict,
       '-show_format',
       '-show_streams',
       '-show_chapters',
@@ -272,6 +282,7 @@ export async function probeMediaInfo(
     frames = await run(
       path,
       [
+        ...restrict,
         '-select_streams',
         'v',
         '-show_streams',

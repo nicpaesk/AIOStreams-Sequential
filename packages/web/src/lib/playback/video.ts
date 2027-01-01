@@ -86,7 +86,7 @@ const browserCannot = () =>
   t({
     comment: 'Follows "Playback failed:"',
     message:
-      'this browser cannot play this version. Nothing is converted on the server, so try another version, an external player or the desktop app.',
+      'this browser cannot play this version. Try another version, an external player or the desktop app.',
   });
 
 const HLS = 'application/vnd.apple.mpegurl';
@@ -150,7 +150,8 @@ function trackElement(
  * layers over it; text shows as its text tracks.
  */
 export function videoEngine(
-  video: React.RefObject<HTMLVideoElement | null>
+  video: React.RefObject<HTMLVideoElement | null>,
+  originalSubtitles?: string | false
 ): EngineFactory {
   return (emit) => {
     let file: EngineFile | null = null;
@@ -331,6 +332,7 @@ export function videoEngine(
     };
 
     return {
+      htmlVideo: true,
       load(next) {
         const el = video.current;
         if (!el) return;
@@ -345,9 +347,9 @@ export function videoEngine(
           el.volume = Math.min(1, next.volume.volume);
           el.muted = next.volume.muted;
         }
-        if (readsOwnSubtitles(next.source)) {
+        if (originalSubtitles !== false && readsOwnSubtitles(next.source)) {
           const opened = embeddedSubtitles(
-            next.url,
+            originalSubtitles ?? next.url,
             next.headers,
             currentHost().fetchFile
           );
@@ -405,7 +407,8 @@ export function videoEngine(
             // A file the browser can't read may still play as the server converts it.
             if (
               !next.source.IsInfiniteStream &&
-              el.error?.code !== MediaError.MEDIA_ERR_NETWORK
+              (el.error?.code === MediaError.MEDIA_ERR_DECODE ||
+                el.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
             )
               return emit({
                 type: 'unplayable',

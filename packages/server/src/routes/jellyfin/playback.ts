@@ -1,6 +1,9 @@
 import { Router, type Request, type Response } from 'express';
 import {
   allSourcesOf,
+  applyStoredMediaInfo,
+  canConvertSource,
+  withConversionInput,
   chooseReleaseFile,
   config as appConfig,
   createLogger,
@@ -29,6 +32,7 @@ import {
   bodyField,
   bodyOf,
   contextFromCredentials,
+  jf,
   jfOptional,
   param,
   qs,
@@ -47,6 +51,9 @@ import {
   maxVersionsFor,
   resolvePlayback,
 } from './resolve.js';
+
+import { begin, ffmpeg, sessionFor } from './compatibility/session.js';
+import { readFix } from './compatibility/plan.js';
 
 const logger = createLogger('jellyfin');
 const router: Router = Router({ mergeParams: true });
@@ -331,12 +338,143 @@ async function playbackInfo(req: Request, res: Response) {
     hasSegments: hasSegments(loc.ctx, memo),
     fields: fieldsOf(req),
   });
+  // Per-response only. Never mark the original unplayable or trigger Jellyfin's bitrate ladder.
+  if (ffmpeg && named && canConvertSource(named) && sources[0]?.aiostreams) {
+    sources[0].aiostreams = {
+      ...(sources[0].aiostreams as object),
+      compatibility: true,
+    };
+  }
   res.json({ MediaSources: sources, PlaySessionId: memo.psid });
 }
 
 router.get('/Items/:itemId/PlaybackInfo', jfOptional(playbackInfo));
 router.post('/Items/:itemId/PlaybackInfo', jfOptional(playbackInfo));
 router.get('/Items/:itemId/MediaSources', jfOptional(playbackInfo));
+
+router.post(
+  '/Items/:itemId/Compatibility',
+  jf(async (req, res, ctx) => {
+    const body = bodyOf(req);
+    const fix = readFix(body);
+    if (!ffmpeg || (!fix && body.mode !== 'inspect')) {
+      res.sendStatus(400);
+      return;
+    }
+    const loc = await locate(req, param(req, 'itemId'));
+    const memo = loc?.memo;
+    const source = memo?.sources.find((s) => s.msid === loc?.requestedMsid);
+    if (!memo || !source || !canConvertSource(source)) {
+      res.sendStatus(404);
+      return;
+    }
+    if (!fix) {
+      // An ordinary first play may have a zero probe wait. Join the existing
+      // probe queue in the background without delaying playback or starting FFmpeg.
+      const copy = { ...source };
+      await applyStoredMediaInfo(copy, memo.titleMetadata, {
+        waitMs: 8000,
+        clientIp: ctx.userData.ip,
+      }).catch(() => false);
+      if (copy.extension.mediaInfoQuality !== 'probe') {
+        res.json([]);
+        return;
+      }
+      const [inspected] = mediaSourcesFrom(req, ctx, memo, {
+        firstId: copy.msid,
+        offered: [copy],
+        tracks: await trackPreferences(ctx),
+      });
+      res.json(inspected.MediaStreams.filter((s) => !s.IsExternal));
+      return;
+    }
+    const startMs = body.startMs ?? 0;
+    if (
+      typeof startMs !== 'number' ||
+      !Number.isSafeInteger(startMs) ||
+      startMs < 0
+    ) {
+      res.sendStatus(400);
+      return;
+    }
+    const disconnect = new AbortController();
+    res.once('close', () => {
+      if (!res.writableFinished) disconnect.abort();
+    });
+    const result = await begin(
+      ctx.token,
+      fix,
+      (signal, run) => withConversionInput(source, signal, run),
+      disconnect.signal
+    );
+    if (!result) {
+      res.sendStatus(409);
+      return;
+    }
+    if ('id' in result) {
+      // Leave the original playing until the requested segment actually exists.
+      const job = sessionFor(result.id);
+      const stop = () => job?.stop();
+      disconnect.signal.addEventListener('abort', stop, { once: true });
+      const ready =
+        !res.destroyed && (await job?.prepare(startMs).catch(() => false));
+      disconnect.signal.removeEventListener('abort', stop);
+      if (!ready || res.destroyed) {
+        stop();
+        if (!res.destroyed) res.sendStatus(409);
+        return;
+      }
+    }
+    res.json(result);
+  })
+);
+
+// Native video elements cannot attach an Authorization header to HLS segments.
+// The short-lived random capability identifies just this rendition of this file.
+router.get('/Videos/Compatibility/:key/:part', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const job = sessionFor(param(req, 'key'));
+  const part = param(req, 'part');
+  if (!job) {
+    res.sendStatus(404);
+    return;
+  }
+  if (part === 'index.m3u8') {
+    job.touch();
+    res.type('application/vnd.apple.mpegurl').send(job.manifest);
+    return;
+  }
+  if (!/^\d{1,5}\.ts$/.test(part)) {
+    res.sendStatus(404);
+    return;
+  }
+  const file = await job.segment(parseInt(part, 10)).catch(() => undefined);
+  if (!file) {
+    res.sendStatus(404);
+    return;
+  }
+  res.type('video/mp2t').sendFile(file, { cacheControl: false }, (error) => {
+    if (error && !res.headersSent) res.sendStatus(404);
+  });
+});
+
+router.post(
+  '/Videos/Compatibility/:key',
+  jf((req, res, ctx) => {
+    const job = sessionFor(param(req, 'key'));
+    if (job && job.owner === ctx.token) job.touch();
+    res.sendStatus(204);
+  })
+);
+
+router.delete(
+  '/Videos/Compatibility/:key',
+  jf((req, res, ctx) => {
+    const job = sessionFor(param(req, 'key'));
+    if (job && job.owner === ctx.token) job.stop();
+    res.sendStatus(204);
+  })
+);
 
 async function chooseFile(req: Request, res: Response) {
   const loc = await locate(req, param(req, 'itemId'));

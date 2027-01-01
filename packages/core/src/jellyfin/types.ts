@@ -64,6 +64,8 @@ export interface AiostreamsSourceExtension {
   releaseGroup?: string;
   indexer?: string;
   mediaInfoQuality?: string;
+  /** The server can read this version for an on-demand playback fix. */
+  compatibility?: boolean;
   filename?: string;
   folderName?: string;
   editions?: string[];

@@ -15,6 +15,7 @@ import {
   requestOrigin,
   resolveConfig,
 } from './context.js';
+import { ffmpeg } from './compatibility/session.js';
 import { relayMode } from '../../party/mode.js';
 import { prefsScope } from './preferences.js';
 
@@ -55,6 +56,7 @@ const FEATURES = {
   parties: 1,
   /** CORS lets the `X-AIOStreams-*` headers through. */
   clientHints: 1,
+  ...(ffmpeg && { compatibility: 1 }),
 } as const;
 
 export async function publicInfo(req: Request) {

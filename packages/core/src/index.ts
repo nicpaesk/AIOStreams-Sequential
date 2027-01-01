@@ -32,6 +32,10 @@ export * from './app-reports/index.js';
 export * from './watch-state/index.js';
 export * from './jellyfin/index.js';
 export * from './sync/index.js';
+export {
+  canConvertSource,
+  withConversionInput,
+} from './media-info/conversion.js';
 export { requestTitleMetadata } from './media-info/lookup.js';
 export {
   onPlay,

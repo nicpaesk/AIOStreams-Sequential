@@ -50,6 +50,7 @@ import {
   type PlayerEngine,
   type PipWindow,
 } from '@/lib/settings';
+import { useFeature } from '@/lib/jellyfin/server-info';
 import { useSession } from '@/lib/jellyfin/session';
 import { mayConvert, qualityOptions } from '@/lib/playback/quality';
 import { canMinimise } from '@/lib/playback/session';
@@ -162,6 +163,10 @@ function PlayerCard() {
   const [pipWindow, setPipWindow] = useSetting(
     settings.player.pictureInPicture
   );
+  const hasFixes = useFeature('compatibility');
+  const [compatibility, setCompatibility] = useSetting(
+    settings.player.compatibility
+  );
   const [quality, setQuality] = useSetting(settings.player.quality);
   const { user } = useSession();
   const found = useExternalPlayers();
@@ -272,6 +277,21 @@ function PlayerCard() {
           options={engineOptions()}
           value={engine}
           onValueChange={(v) => setEngine(v as PlayerEngine)}
+        />
+      )}
+      {hasFixes && own && (
+        <Select
+          label={t`Playback compatibility`}
+          help={t`On this device, try the original first. Automatic can fix unsupported audio in the browser. Choose Fix playback in the player for other problems. Video keeps its original resolution.`}
+          options={[
+            { value: 'auto', label: t`Automatic` },
+            { value: 'manual', label: t`Manual fixes only` },
+            { value: 'off', label: t`Off` },
+          ]}
+          value={compatibility}
+          onValueChange={(v: string) =>
+            setCompatibility(v as typeof compatibility)
+          }
         />
       )}
       {mayConvert(user) && own && (
