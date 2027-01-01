@@ -26,7 +26,7 @@ excluded for each title.
 
 ### Sequential
 
-The addons in Group 1 run together. When they finish, the next applicable
+By default the addons in Group 1 run together. When they finish, the next applicable
 group runs only if its condition returns `true`. The first false or invalid
 condition ends automatic searching. Results from earlier groups remain available.
 A group with no applicable addons is skipped entirely. A group that was queried
@@ -55,10 +55,38 @@ works even when the previous group found nothing. The existing list stays
 visible while the server combines the candidates and reapplies your settings.
 Sorting and limits can move or replace a previous result.
 
-Use **Search again** to restart the automatic search, including when a saved
+Use **Search again** to restart the search, including when a saved
 search has expired. Manual expansion changes no settings. It requires a server
 and app that support the feature and a lookup using stream addons. A video
 already carrying playable inline sources needs no addon search.
+
+### Prefetch groups in the app
+
+To start the backups early, choose **Addons → Strategy → Groups → Sequential**
+and turn on **Prefetch groups in the app**. The setting is off by default
+(`groups.prefetch`). It affects only the AIOStreams app’s version picker.
+
+1. The picker starts every applicable group in parallel. It waits only for the
+   first applicable group in your configured order, even if a later group
+   finishes sooner.
+2. Select **Show more** to reveal exactly one more applicable group. If that
+   group is still running, the picker waits for it. Earlier results stay
+   visible while it waits. The usual filters, sorting and limits apply to the
+   combined results.
+3. Keep selecting **Show more** until there are no groups left. An empty group
+   still takes one step. **Search again** starts over.
+
+For example, if Group 1 returns nothing and Group 2 has already found a
+match, select **Show more** to see Group 2. Group 3 stays hidden even when
+its condition is `true`. The picker ignores conditions while prefetching.
+Other clients and background searches still use the saved Sequential
+conditions and condition input.
+
+<Callout type="warn">
+  Prefetching can increase addon traffic and use more of a provider’s request
+  allowance. Every eligible group starts even if you never select **Show more**.
+  Leave it off to query backups only when needed.
+</Callout>
 
 ### Parallel (default)
 
@@ -140,7 +168,7 @@ count(resolution(previousStreams, '2160p')) == 0 or previousGroupTimeTaken > 500
 
 ## When a condition fails
 
-With **Parallel** behaviour every group is fetched at once, so a group can already have results by the time an earlier condition fails. **When a Condition Fails** decides what happens to them. It has no effect on **Sequential**, where later groups were never fetched in the first place.
+With **Parallel** behaviour every group is fetched at once, so a group can already have results by the time an earlier condition fails. **When a Condition Fails** decides what happens to them. This choice applies only to **Parallel**. Sequential searches stop automatically at the first failed condition, and the app’s optional prefetch mode uses **Show more** instead.
 
 | Option                               | Behaviour                                                                                                                                                 |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |

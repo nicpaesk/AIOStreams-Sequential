@@ -74,6 +74,26 @@ test('condition input is opt-in for legacy batches', async () => {
   );
 });
 
+test('prefetch is optional, strictly boolean and preserves automatic search settings', async () => {
+  const data = config('false');
+  strictEqual((await validateConfig(data)).groups?.prefetch, undefined);
+  data.groups!.conditionInput = 'batches';
+  for (const prefetch of [true, false]) {
+    data.groups!.prefetch = prefetch;
+    deepStrictEqual((await validateConfig(data)).groups, data.groups);
+  }
+  await rejects(
+    validateConfig({ ...data, groups: { ...data.groups, prefetch: 'false' } }),
+    /prefetch/
+  );
+});
+
+test('prefetch keeps validating conditions for clients that use automatic search', async () => {
+  const data = config('123');
+  data.groups!.prefetch = true;
+  await rejects(validateConfig(data), /Group 2.*boolean/);
+});
+
 test('an implicit first group works only when unassigned presets exist', async () => {
   const data = config();
   data.groups!.groupings![0].addons = [];

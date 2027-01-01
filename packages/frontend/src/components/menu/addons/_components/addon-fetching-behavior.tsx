@@ -15,6 +15,7 @@ import {
   useSortableRows,
 } from '../../../shared/sortable-rows';
 import { Select } from '@aiostreams/ui/select';
+import { Switch } from '@aiostreams/ui/switch';
 import { TextInput } from '@aiostreams/ui/text-input';
 import { Combobox } from '@aiostreams/ui/combobox';
 import { Button } from '@aiostreams/ui/button';
@@ -104,8 +105,8 @@ function GroupList() {
   return (
     <>
       <div className="text-sm text-gray-300 mb-2">
-        Group 1 always runs. Unassigned addons join it automatically. Only
-        enabled addons that serve streams for the requested title are queried.
+        Unassigned addons join Group 1 automatically. Groups with no enabled
+        addons that serve streams for this title are skipped.
       </div>
       <SortableList rows={rows}>
         {groupings.map((group, index) => {
@@ -140,7 +141,9 @@ function GroupList() {
                   value={index === 0 ? FIRST_GROUP_CONDITION : group.condition}
                   disabled={index === 0}
                   label={
-                    index === 0 ? 'Always runs' : `Group ${index + 1} condition`
+                    index === 0
+                      ? 'No condition'
+                      : `Group ${index + 1} condition`
                   }
                   placeholder="count(totalStreams) < 4"
                   onValueChange={(value) => {
@@ -198,6 +201,7 @@ export function AddonFetchingBehaviorCard() {
   const { isInherited } = useParentInheritance();
   const mode = fetchingStrategy(userData);
   const sequential = userData.groups?.behaviour === 'sequential';
+  const prefetch = sequential && userData.groups?.prefetch === true;
   const extending =
     userData.parentConfig?.mergeStrategies?.presets === 'extend';
 
@@ -231,7 +235,7 @@ export function AddonFetchingBehaviorCard() {
     default:
       'Fetch from all addons simultaneously and wait for all addons to finish fetching before returning results.',
     groups:
-      'Each group checks the results of earlier groups. Addons within a group run together.',
+      'Arrange your addons in order of preference. Addons within a group run together.',
     dynamic:
       'All addons start fetching at the same time. As soon as any addon returns results, the exit condition is evaluated. If the condition is met, results are returned immediately and any remaining addon results are ignored.',
   };
@@ -299,15 +303,50 @@ export function AddonFetchingBehaviorCard() {
               { label: 'Sequential', value: 'sequential' },
             ]}
             help={
-              sequential
-                ? 'Start one group at a time. A false condition stops automatic fetching for that group and all later groups.'
-                : 'Start all groups together. Conditions decide which results to include and how long to wait.'
+              !sequential
+                ? 'Start all groups together. Conditions decide which results to include and how long to wait.'
+                : prefetch
+                  ? 'The version picker shows one group at a time. Other searches still run groups in order and stop at the first false condition.'
+                  : 'Start one group at a time. A false condition stops automatic fetching for that group and all later groups.'
             }
           />
 
+          {sequential && (
+            <div className="space-y-1 rounded-lg border border-[--border] px-3 py-2">
+              <Switch
+                side="right"
+                label="Prefetch groups in the app"
+                value={prefetch}
+                onValueChange={(value) =>
+                  setUserData((prev) => ({
+                    ...prev,
+                    groups: { ...prev.groups, prefetch: value },
+                  }))
+                }
+              />
+              <p className="text-sm text-gray-300">
+                The AIOStreams app’s version picker starts all eligible groups
+                together when enabled. This can increase addon traffic even if
+                you never select <strong>Show more</strong>.
+              </p>
+              {prefetch && (
+                <p className="text-sm text-gray-300">
+                  Only the first eligible group appears initially, even if it
+                  returns nothing. <strong>Show more</strong> reveals one more
+                  group in order, waiting for it if needed. The picker ignores
+                  group conditions.
+                </p>
+              )}
+            </div>
+          )}
+
           {sequential ? (
             <Select
-              label="Condition input"
+              label={
+                prefetch
+                  ? 'Condition input for other searches'
+                  : 'Condition input'
+              }
               value={userData.groups?.conditionInput ?? 'candidates'}
               onValueChange={(value) => {
                 setUserData((prev) => ({
@@ -361,8 +400,13 @@ export function AddonFetchingBehaviorCard() {
           <GroupList />
           {sequential && (
             <p className="text-sm">
-              In the AIOStreams web app, <strong>Search next group</strong> runs
-              one more eligible group even if its condition failed.{' '}
+              {!prefetch && (
+                <>
+                  In the AIOStreams web app, <strong>Search next group</strong>{' '}
+                  runs one more eligible group even if its condition
+                  failed.{' '}
+                </>
+              )}
               <strong>Search again</strong> restarts the search.
             </p>
           )}

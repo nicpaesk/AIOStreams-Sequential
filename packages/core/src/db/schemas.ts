@@ -968,6 +968,8 @@ export const UserDataSchema = z.object({
       behaviour: z.enum(['sequential', 'parallel']).optional(),
       /** Sequential conditions use filtered, deduplicated candidates by default. */
       conditionInput: z.enum(['candidates', 'batches']).optional(),
+      /** Sequential app picker only. Fetch all groups now and reveal one at a time. */
+      prefetch: z.boolean().optional(),
       onConditionFailure: z
         .enum(['stop', 'skip', 'includeFinished'])
         .optional(),
