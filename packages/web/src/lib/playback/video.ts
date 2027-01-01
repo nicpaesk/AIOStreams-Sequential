@@ -26,6 +26,13 @@ import type {
   EngineTrack,
   ServerSubtitle,
 } from './engine';
+import {
+  captionOrdinal,
+  feedFor,
+  followCaptions,
+  type CaptionFeed,
+} from './caption-feed';
+import type { EventSink } from '@/lib/subtitles/embedded';
 import { ownTrackLabel } from './controller';
 import { HLS, openHls } from './hls';
 import {
@@ -98,7 +105,9 @@ interface FileTrack {
   id: string;
   label: string;
   track: TextTrack;
-  text: string;
+  text: string | null;
+  feed?: CaptionFeed;
+  captionOrdinal?: number;
 }
 
 function trackElement(
@@ -140,6 +149,8 @@ export function videoEngine(
     // The one shown as text goes through this track; a video's text tracks can't be removed.
     let ownText: { el: HTMLVideoElement; track: TextTrack } | null = null;
     let stopOwnText = () => {};
+    let positionCaptions: ((seek?: boolean) => void) | undefined;
+    let shared: CaptionFeed | undefined;
     let detach = () => {};
     let hls: { destroy(): void } | null = null;
     const dropHls = () => {
@@ -181,6 +192,7 @@ export function videoEngine(
         for (const cue of Array.from(track.cues ?? [])) placeCue(cue as VTTCue);
     };
     const hideOwnText = () => {
+      positionCaptions = undefined;
       stopOwnText();
       stopOwnText = () => {};
       const track = ownText?.track;
@@ -193,13 +205,13 @@ export function videoEngine(
     };
     const showOwnText = (
       el: HTMLVideoElement,
-      reading: EmbeddedSubtitles,
-      number: number
+      read: (sink: EventSink) => (() => void) | null
     ) => {
       if (ownText?.el !== el)
         ownText = { el, track: el.addTextTrack('subtitles') };
       const { track } = ownText;
-      const stop = reading.read(number, {
+      track.mode = 'hidden';
+      const stop = read({
         events(events) {
           const by = (shifted.get(track) ?? 0) / 1000;
           for (const event of events) {
@@ -234,8 +246,20 @@ export function videoEngine(
           title: t.label,
         })),
         ...ownTracks.map(ownSubtitleTrack),
-        ...files.map(({ id, label }) => ({
+        ...(shared?.id.startsWith('mkv:') &&
+        !ownTracks.some((t) => 'mkv:' + t.number === shared?.id)
+          ? [
+              {
+                id: shared.id,
+                type: 'subtitle' as const,
+                label: shared.label,
+                captionOrdinal: shared.ordinal,
+              },
+            ]
+          : []),
+        ...files.map(({ id, label, captionOrdinal }) => ({
           id,
+          captionOrdinal,
           type: 'subtitle' as const,
           label,
           external: true,
@@ -255,6 +279,38 @@ export function videoEngine(
       layer = null;
       hideOwnText();
       const el = video.current;
+      const selectedFile = files.find((f) => f.id === id);
+      const feed =
+        shared?.id === id && (!selectedFile || selectedFile.feed)
+          ? shared
+          : selectedFile?.feed;
+      if (el && feed) {
+        for (const track of textTracks()) track.mode = 'disabled';
+        showOwnText(el, (sink) => {
+          const follower = followCaptions(feed, sink.events, (reason) => {
+            sink.lost(reason);
+            // Degrade only the captions. A failed sidecar must not tear
+            // down a healthy A/V repair or restart the same feed forever.
+            if (feed === shared) shared = undefined;
+            const original = ownTracks.find((t) => 'mkv:' + t.number === id);
+            if (original && embedded) setSubtitle('mkv:' + original.number);
+            else setSubtitle(null);
+          });
+          positionCaptions = (seek) =>
+            follower.position(el.currentTime * 1000 - delayMs, seek);
+          positionCaptions();
+          el.addEventListener('seeking', seek);
+          function seek() {
+            positionCaptions?.(true);
+          }
+          return () => {
+            el.removeEventListener('seeking', seek);
+            follower.stop();
+          };
+        });
+        set({ subtitle: id });
+        return;
+      }
       const picked = drawSubtitle(
         id,
         { own: ownTracks, embedded, server: subtitles },
@@ -271,7 +327,7 @@ export function videoEngine(
       layer = picked.layer;
       const own = picked.own;
       if (!picked.drawn && el && own && embedded && own.kind !== 'pgs')
-        showOwnText(el, embedded, own.number);
+        showOwnText(el, (sink) => embedded!.read(own.number, sink));
       const shown = layer ? undefined : elements[at];
       if (shown && shown.readyState >= HTMLTrackElement.LOADED) {
         const fresh = shown.cloneNode() as HTMLTrackElement;
@@ -299,6 +355,7 @@ export function videoEngine(
       embedded?.close();
       embedded = null;
       ownTracks = [];
+      shared = undefined;
     };
 
     return {
@@ -318,6 +375,9 @@ export function videoEngine(
           el.volume = Math.min(1, next.volume.volume);
           el.muted = next.volume.muted;
         }
+        shared = next.originalSubtitles
+          ? next.originalSubtitles.captions
+          : undefined;
         const original = next.originalSubtitles ?? next;
         if (original && readsOwnSubtitles(next.source)) {
           const opened = embeddedSubtitles(
@@ -364,6 +424,7 @@ export function videoEngine(
           waiting: () => set({ waiting: true }),
           canplay: () => set({ waiting: false, paused: el.paused }),
           timeupdate: () => {
+            positionCaptions?.();
             embedded?.setPosition(el.currentTime * 1000, bufferedAhead(el));
             emit({
               type: 'position',
@@ -485,6 +546,7 @@ export function videoEngine(
       },
       setSubtitleDelay(ms) {
         delayMs = ms;
+        positionCaptions?.();
         shiftCues();
         layer?.setDelay(ms);
       },
@@ -512,9 +574,13 @@ export function videoEngine(
       ...ownLines(() => embedded),
       subtitleFiles: {
         types: READABLE_SUBTITLE_TYPES,
+        windowed: true,
         add: async (added) => {
           checkSubtitleFile(added, READABLE_SUBTITLE_TYPES);
-          const { text, cues } = await readSubtitleFile(added);
+          const feed = feedFor(added);
+          const { text, cues } = feed
+            ? { text: null, cues: [] }
+            : await readSubtitleFile(added);
           const el = video.current;
           if (!el) return;
           const track = el.addTextTrack('subtitles', added.name);
@@ -524,7 +590,17 @@ export function videoEngine(
               new VTTCue(cue.startMs / 1000, cue.endMs / 1000, cue.text)
             );
           const id = `file:${files.length}`;
-          files = [...files, { id, label: added.name, track, text }];
+          files = [
+            ...files,
+            {
+              id,
+              label: added.name,
+              track,
+              text,
+              feed,
+              captionOrdinal: captionOrdinal(added),
+            },
+          ];
           listTracks();
           placeCues();
           setSubtitle(id);

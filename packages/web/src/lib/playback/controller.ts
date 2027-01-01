@@ -1,3 +1,4 @@
+import type { DeviceReadout } from './device-verification';
 import { t } from '@lingui/core/macro';
 import { storage } from '@/lib/storage';
 import type { JellyfinClient } from '@/lib/jellyfin/client';
@@ -26,6 +27,8 @@ export interface Track {
   lang?: string;
   /** One of the file's own, rather than one loaded beside it. */
   file?: boolean;
+  /** A text repair for this embedded stream, distinct from a user upload. */
+  captionOrdinal?: number;
   /** A subtitle's title and flags, which its type is read from. */
   facts?: SubtitleFacts;
 }
@@ -99,7 +102,7 @@ export type SyncOutcome = { asked: boolean } & (
 export type SyncStatus = 'hand' | 'synced' | 'retimed' | 'unmatched' | 'speed';
 
 /** One set of controls over whichever player the page runs in. */
-export interface PlayerController {
+export interface PlayerController extends DeviceReadout {
   htmlVideo?: boolean;
   fixPlayback?: {
     options: Track[];
@@ -160,6 +163,7 @@ export interface PlayerController {
   };
   /** Loads a subtitle file from this device; `types` are the extensions it reads. */
   subtitleFiles?: {
+    windowed?: boolean;
     types: readonly string[];
     add(file: File): Promise<void>;
   };

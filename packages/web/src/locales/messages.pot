@@ -98,11 +98,11 @@ msgstr ""
 msgid "Playback compatibility"
 msgstr ""
 
-#: src/lib/playback/use-repair.ts
+#: src/lib/playback/use-device-verification.ts
 msgid "Playing in SDR at the original resolution."
 msgstr ""
 
-#: src/app/player/page.tsx
+#: src/lib/playback/use-device-verification.ts
 msgid "Playing with stereo audio."
 msgstr ""
 
@@ -118,7 +118,7 @@ msgstr ""
 msgid "Restore original playback"
 msgstr ""
 
-#: src/app/player/page.tsx
+#: src/lib/playback/use-device-verification.ts
 msgid "The fix couldn’t play. Returning to the original stream."
 msgstr ""
 

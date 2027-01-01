@@ -14,6 +14,9 @@ export interface Fix {
   allowToneMap?: boolean;
   audioCodec?: string;
   subtitleCodec?: string;
+  /** Optional plain text alongside an A/V repair, never a request to burn. */
+  sidecar?: number;
+  sidecarCodec?: string;
   /** A prediction made by the browser must agree with the actual audio. */
   automatic?: string;
 }
@@ -29,6 +32,8 @@ export function readFix(body: Record<string, unknown>): Fix | undefined {
     allowToneMap,
     audioCodec,
     subtitleCodec,
+    sidecar,
+    sidecarCodec,
   } = body;
   const ordinal = (n: unknown) =>
     typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 256;
@@ -44,6 +49,9 @@ export function readFix(body: Record<string, unknown>): Fix | undefined {
         subtitleCodec !== undefined) ||
     (audioCodec !== undefined && !codec(audioCodec)) ||
     (subtitleCodec !== undefined && !codec(subtitleCodec)) ||
+    (sidecar === undefined
+      ? sidecarCodec !== undefined
+      : mode === 'subtitle' || !ordinal(sidecar) || !codec(sidecarCodec)) ||
     (stereo !== undefined && typeof stereo !== 'boolean') ||
     (allowToneMap !== undefined && typeof allowToneMap !== 'boolean') ||
     (automatic !== undefined &&
@@ -62,6 +70,8 @@ export function readFix(body: Record<string, unknown>): Fix | undefined {
     burn: burn as boolean | undefined,
     audioCodec,
     subtitleCodec,
+    sidecar: sidecar as number | undefined,
+    sidecarCodec: sidecarCodec as string | undefined,
   };
 }
 
@@ -71,6 +81,7 @@ export interface Plan {
   audio?: number;
   picture?: number;
   text?: number;
+  sidecar?: { ordinal: number; index: number; codec: string };
   encode: boolean;
   stereo: boolean;
   toneMap: boolean;
@@ -78,6 +89,8 @@ export interface Plan {
   height?: number;
   channels?: number;
 }
+
+const TEXT_CODEC = /^(?:ass|ssa|subrip|srt|mov_text|webvtt|text)$/;
 
 export function planFor(info: MediaInfoRecord, fix: Fix): Plan | undefined {
   const video = info.tracks.find((t) => t.type === 'video');
@@ -136,13 +149,23 @@ export function planFor(info: MediaInfoRecord, fix: Fix): Plan | undefined {
         return;
       plan.picture = sub.index;
       plan.encode = true;
-    } else if (
-      /^(?:ass|ssa|subrip|srt|mov_text|webvtt|text)$/.test(sub.codec)
-    ) {
+    } else if (TEXT_CODEC.test(sub.codec)) {
       if (fix.burn !== false || fix.stereo) return;
       plan.text = sub.index;
       return plan;
     } else return;
+  } else if (fix.sidecar !== undefined) {
+    const sub = info.tracks.filter((t) => t.type === 'subtitle')[fix.sidecar];
+    if (
+      sub?.codec &&
+      sub.codec === fix.sidecarCodec &&
+      TEXT_CODEC.test(sub.codec)
+    )
+      plan.sidecar = {
+        ordinal: fix.sidecar,
+        index: sub.index,
+        codec: sub.codec,
+      };
   }
   if (plan.stereo && !sound) return;
   // The client loads MPEG-TS containing AVC + optional AAC. A request to
@@ -338,7 +361,31 @@ export function hlsArgs(
     String(first),
     '-segment_list',
     'complete.csv',
-    '%d.ts'
+    '%d.ts',
+    // Same demuxer as the selected A/V tracks. The separate SRT output
+    // terminates each cue (WebVTT only separates adjacent cues). Restore
+    // the exact input seek offset including the copy worker's GOP nudge.
+    ...(p.sidecar
+      ? [
+          '-map',
+          '0:' + p.sidecar.index,
+          '-c:s',
+          'srt',
+          '-map_metadata',
+          '-1',
+          '-map_chapters',
+          '-1',
+          '-avoid_negative_ts',
+          'disabled',
+          '-output_ts_offset',
+          String(seek),
+          '-flush_packets',
+          '1',
+          '-f',
+          'srt',
+          'pipe:3',
+        ]
+      : [])
   );
 }
 

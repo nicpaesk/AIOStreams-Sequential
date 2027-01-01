@@ -81,6 +81,7 @@ function serverSubtitles(
 
 const asTrack = (track: EngineTrack): Track => ({
   id: track.id,
+  captionOrdinal: track.captionOrdinal,
   lang: track.lang,
   ...trackRow(track, track.type, track.label),
 });
@@ -622,6 +623,8 @@ export function usePlayer(
   const { addedSubtitles } = opts;
   return {
     htmlVideo: engine.htmlVideo,
+    playbackSignals: engine.playbackSignals,
+    onOutputChange: engine.onOutputChange,
     state: { ...state, subtitle: shown },
     playhead,
     audioTracks: tracks.filter((t) => t.type === 'audio').map(asTrack),
@@ -672,6 +675,7 @@ export function usePlayer(
       subtitleFiles && addedSubtitles
         ? {
             types: subtitleFiles.types,
+            windowed: subtitleFiles.windowed,
             async add(file) {
               const opened = generation.current;
               await subtitleFiles.add(file);

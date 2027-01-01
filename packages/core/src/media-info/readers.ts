@@ -12,6 +12,7 @@ import {
   MIN_PLAUSIBLE_FILE_SIZE,
 } from '../main/failover.js';
 import type { OpenedFile } from './probe.js';
+import { renewableRanges } from './playback-ranges.js';
 
 /** No probe reads more than this from a remote file, however it seeks. */
 const HTTP_READ_CAP = 96 * 1024 * 1024;
@@ -87,16 +88,30 @@ export async function httpReader(
   url: string,
   signal: AbortSignal,
   headers: Record<string, string> = {},
-  purpose: 'probe' | 'playback' = 'probe'
+  purpose: 'probe' | 'playback' = 'probe',
+  renew?: (signal: AbortSignal) => Promise<string | undefined>
 ): Promise<OpenedFile> {
   // Through makeRequest, so reads take the instance's proxy and host rules.
-  const read = (target: string, range: string, readSignal: AbortSignal) =>
-    makeRequest(target, {
+  const read = async (
+    target: string,
+    range: string,
+    readSignal: AbortSignal
+  ) => {
+    const response = await makeRequest(target, {
       timeout: 0,
       signal: readSignal,
       headers: { ...headers, Range: range },
       ignoreRecursion: true,
     });
+    if (
+      response.redirected &&
+      isOwnHostRedirect(rewriteRequestUrl(new URL(target)).href, response.url)
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('redirected to an error video');
+    }
+    return response;
+  };
   const head = await read(url, 'bytes=0-0', signal);
   await head.body?.cancel().catch(() => undefined);
   const size =
@@ -108,12 +123,6 @@ export async function httpReader(
       `no ranged reads from ${new URL(url).host} (${head.status})`
     );
   }
-  const requested = rewriteRequestUrl(new URL(url)).href;
-  const errorVideo = (response: Response) =>
-    response.redirected && isOwnHostRedirect(requested, response.url);
-  if (errorVideo(head)) {
-    throw new Error('redirected to an error video');
-  }
   if (size < MIN_PLAUSIBLE_FILE_SIZE) {
     throw new Error(`a ${size}-byte file is too small to be the release`);
   }
@@ -122,20 +131,29 @@ export async function httpReader(
     pathName(head.url) ??
     pathName(url);
   let bytesRead = 0;
-  return {
+  const ranged =
+    purpose === 'playback' && renew
+      ? renewableRanges({
+          url,
+          size,
+          signal,
+          read,
+          renew,
+          etag: head.headers.get('etag'),
+          account(bytes) {
+            file.onRead?.(bytes);
+          },
+        })
+      : undefined;
+  const file: OpenedFile = {
     size,
     name,
     open: async (start, end, rangeSignal) => {
-      const response = await read(
-        // Re-follows redirects, so makeRequest's per-hop auth rules apply.
-        url,
-        `bytes=${start}-${end - 1}`,
-        AbortSignal.any([signal, rangeSignal])
-      );
-      if (errorVideo(response)) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new Error('redirected to an error video');
-      }
+      // Re-follow redirects through makeRequest on every range.
+      const active = AbortSignal.any([signal, rangeSignal]);
+      const response = ranged
+        ? await ranged(start, end, active)
+        : await read(url, `bytes=${start}-${end - 1}`, active);
       if (response.status !== 206 || !response.body) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error(`range read failed (${response.status})`);
@@ -160,4 +178,5 @@ export async function httpReader(
       return counted;
     },
   };
+  return file;
 }

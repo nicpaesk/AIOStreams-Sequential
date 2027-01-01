@@ -57,7 +57,17 @@ export function selectionFor(
     normalize(s.memo.sources[0].msid) !== normalize(msid)
   )
     return;
-  return { memo: s.memo, source: s.memo.sources[0], playKey: key };
+  return {
+    memo: s.memo,
+    source: s.memo.sources[0],
+    playKey: key,
+    renew() {
+      if (selections.get(key) !== s || s.expires <= Date.now()) return;
+      selections.delete(key);
+      s.expires = Date.now() + ttl;
+      selections.set(key, s);
+    },
+  };
 }
 
 /** Only HLS readers get a narrowly scoped exception to the usual token check. */

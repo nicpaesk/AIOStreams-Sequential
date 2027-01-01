@@ -57,7 +57,6 @@ import {
 import { usePlayer } from '@/lib/playback/use-player';
 import type { EngineFactory, StatsRow } from '@/lib/playback/engine';
 import { videoEngine } from '@/lib/playback/video';
-import { observePlayback } from '@/lib/playback/verify-repair';
 import { playsWithWebGpu } from '@/lib/playback/player-choice';
 import { webGpuEngine } from '@/lib/playback/webgpu';
 import {
@@ -914,71 +913,6 @@ function Player(props: PlayerProps) {
   );
 }
 
-/** The real player still has to open the verified rendition. A cold start
- * can fail even after a successful check (decoder limits, expired media).
- * Restore once, and leave the original in manual mode to avoid a loop. */
-function useRepairStartup(
-  repair: Repair | undefined,
-  change: (next: Repair) => void,
-  player: PlayerController,
-  video: React.RefObject<HTMLVideoElement | null>
-) {
-  const latest = useLatest(player);
-  const settled = React.useRef(false);
-  const { error, loaded, paused } = player.state;
-  const awaitingPlay = loaded && paused;
-  React.useEffect(() => {
-    if (!repair?.id || settled.current) return;
-    const rollback = () => {
-      if (settled.current) return;
-      settled.current = true;
-      const { state, playhead } = latest.current;
-      change({
-        mode: 'original',
-        at: state.loaded ? playhead.positionMs : repair.at,
-        paused: state.loaded ? state.paused : repair.paused,
-        rate: state.loaded ? state.rate : repair.rate,
-        audioId: repair.audioId,
-        subtitleId: repair.subtitleId,
-      });
-      toast.error(t`The fix couldn’t play. Returning to the original stream.`);
-    };
-    if (error) return rollback();
-    // A paused replacement may wait indefinitely for the viewer to press Play.
-    if (awaitingPlay) return;
-    const timeout = setTimeout(rollback, 20_000);
-    let observe: ReturnType<typeof observePlayback> | undefined;
-    const poll = setInterval(() => {
-      if (settled.current) return;
-      const { state, htmlVideo } = latest.current;
-      if (!state.started || state.waiting || state.paused) return;
-      if (htmlVideo) {
-        const el = video.current;
-        if (!el || el.seeking || el.readyState < 2) return;
-        observe ??= observePlayback(
-          el,
-          !!repair.expectAudio,
-          !!repair.automatic
-        );
-        // Where counters are unavailable, retain the parser evidence from preflight.
-        const result = observe(true);
-        if (result === 'waiting') return;
-        if (result === 'failed') return rollback();
-      }
-      settled.current = true;
-      clearTimeout(timeout);
-      clearInterval(poll);
-      if (repair.automatic) toast.info(t`Playing with stereo audio.`);
-      else if (repair.toneMapped)
-        toast.info(t`Playing in SDR at the original resolution.`);
-    }, 100);
-    return () => {
-      clearTimeout(timeout);
-      clearInterval(poll);
-    };
-  }, [repair, change, latest, video, error, awaitingPlay]);
-}
-
 function Playback({
   repair,
   change,
@@ -1110,6 +1044,7 @@ function Playback({
         : {
             url: directUrl(client, item.Id!, source),
             headers: requiredHeaders(source),
+            captions: repair.captions,
           }
       : undefined,
     resumeTracks: repair
@@ -1153,7 +1088,6 @@ function Playback({
     pictures: fromServer.pictures,
   });
   const player = usePartyPlayer(own, playlistItemId);
-  useRepairStartup(repair, change, player, video);
   const fixPlayback = useRepair(
     item.Id!,
     source,

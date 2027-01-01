@@ -1,5 +1,14 @@
 export const HLS = 'application/vnd.apple.mpegurl';
 
+type Parsed = { audioCodec?: string; videoCodec?: string; hasAudio: boolean };
+const streams = new WeakMap<HTMLVideoElement, Parsed>();
+
+/** Demuxed tracks are useful on TVs without audio counters. They cannot
+ * establish that samples reached a decoder, let alone a physical speaker. */
+export function hlsStreams(video: HTMLVideoElement) {
+  return streams.get(video);
+}
+
 /** Use the same transport, demuxer and decoders for preflight and playback.
  * The handle is available immediately, even while the chunk is loading. */
 export function openHls(
@@ -34,11 +43,17 @@ export function openHls(
         )
           failed('load');
       });
-      if (onProbeAudio) {
-        hls.on(Hls.Events.BUFFER_CODECS, (_, tracks) => {
-          if (!closed && tracks.audio) onProbeAudio();
+      hls.on(Hls.Events.BUFFER_CODECS, (_, tracks) => {
+        if (closed) return;
+        // hls.js may announce audio and video in separate events.
+        const old = streams.get(video);
+        streams.set(video, {
+          audioCodec: tracks.audio?.codec ?? old?.audioCodec,
+          videoCodec: tracks.video?.codec ?? old?.videoCodec,
+          hasAudio: !!tracks.audio || !!old?.hasAudio,
         });
-      }
+        if (tracks.audio) onProbeAudio?.();
+      });
       hls.loadSource(url);
       hls.attachMedia(video);
     })
@@ -49,6 +64,7 @@ export function openHls(
   return {
     destroy() {
       closed = true;
+      streams.delete(video);
       active?.destroy();
     },
   };

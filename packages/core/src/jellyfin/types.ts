@@ -67,6 +67,8 @@ export interface AiostreamsSourceExtension {
   /** The server can read this version for an on-demand playback fix. */
   compatibility?: boolean;
   compatibilityKey?: string;
+  /** Supports renewing an active selection and requesting timed subtitle ranges. */
+  compatibilityWindows?: boolean;
   compatibilityModes?: {
     audio: boolean;
     remux: boolean;

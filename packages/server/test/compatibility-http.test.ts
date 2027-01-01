@@ -54,7 +54,14 @@ describe('compatibility media access', () => {
     expect(
       selectionFor('owner', 'profile', 'movie', 'other', first)
     ).toBeUndefined();
-    vi.advanceTimersByTime(4 * 60 * 60 * 1000);
+    const watching = resolve(second)!;
+    vi.advanceTimersByTime(3 * 60 * 60 * 1000);
+    watching.renew();
+    vi.advanceTimersByTime(2 * 60 * 60 * 1000);
     expect(resolve(first)).toBeUndefined();
+    expect(resolve(second)?.source.url).toBe('second');
+    vi.advanceTimersByTime(2 * 60 * 60 * 1000);
+    watching.renew();
+    expect(resolve(second)).toBeUndefined();
   });
 });

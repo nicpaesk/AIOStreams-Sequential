@@ -16,6 +16,7 @@ import {
   type Plan,
 } from './plan.js';
 import { videoIndex } from './timeline.js';
+import { Sidecar } from './sidecar.js';
 
 const MAX_JOBS = 2;
 const IDLE_MS = 120_000;
@@ -65,6 +66,8 @@ interface Worker {
   journalBytes: number;
   verified?: Promise<boolean>;
   abort: AbortController;
+  sidecar?: Sidecar;
+  retryWithoutSidecar?: boolean;
 }
 
 const execute = promisify(execFile);
@@ -269,7 +272,12 @@ class Session {
       hlsArgs(this.input, this.plan, first, this.cuts),
       {
         cwd: dir,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [
+          'ignore',
+          'pipe',
+          'pipe',
+          this.plan.sidecar ? 'pipe' : 'ignore',
+        ],
         windowsHide: true,
       }
     );
@@ -286,10 +294,21 @@ class Session {
       done: done.promise,
     };
     this.worker = w;
+    const captions = child.stdio[3];
+    if (this.plan.sidecar && captions && 'setEncoding' in captions) {
+      const channel = new Sidecar(
+        Math.round(this.cuts[first] * 1000),
+        Math.round(this.plan.duration * 1000)
+      );
+      w.sidecar = channel;
+      captions.setEncoding('utf8');
+      captions.on('data', (chunk: string) => channel.push(chunk));
+      captions.on('error', () => channel.discard());
+    }
     // Keep only error categories. FFmpeg stderr can contain signed URLs,
     // paths, user-controlled metadata and bearer credentials.
     let diagnostic: Failure = 'failed';
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       if (
         /unknown encoder|no such filter|not found|unsupported/i.test(
           chunk.toString()
@@ -299,7 +318,7 @@ class Session {
     });
     let partial = '';
     let lastTime = -1;
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       const blocks = (partial + chunk.toString()).split(
         /progress=(?:continue|end)\s*/
       );
@@ -323,7 +342,17 @@ class Session {
       w.failed = 'unavailable';
     });
     child.once('close', (code) => {
-      if (!w.ended && code !== 0) w.failed ??= diagnostic;
+      if (!w.ended && code !== 0) {
+        if (w.sidecar && this.worker === w && !w.failed) {
+          // A missing subtitle encoder or bad optional output must not take
+          // down the A/V repair. Retry once with only the original A/V plan.
+          this.plan.sidecar = undefined;
+          w.sidecar = undefined;
+          w.retryWithoutSidecar = true;
+        } else w.failed ??= diagnostic;
+      } else if (code === 0 && !w.failed) {
+        w.sidecar?.finish();
+      }
       w.ended = true;
       done.resolve();
     });
@@ -331,6 +360,24 @@ class Session {
 
   touch() {
     this.accessed = Date.now();
+  }
+
+  /** Read only what this worker has already demuxed. Never trigger a seek or
+   * extend the media lease. Keep one closed segment of slack for pipe delivery. */
+  sidecar(ordinal: number, fromMs: number, toMs: number, codec: string) {
+    const w = this.worker;
+    if (
+      !w?.sidecar ||
+      w.failed ||
+      this.plan.sidecar?.ordinal !== ordinal ||
+      this.plan.sidecar.codec !== codec
+    )
+      return;
+    return w.sidecar.window(
+      fromMs,
+      toMs,
+      Math.round(this.cuts[Math.max(w.first, w.last)] * 1000)
+    );
   }
 
   async prepare(startMs: number, signal?: AbortSignal) {
@@ -417,6 +464,7 @@ class Session {
         return join(w.dir, n + '.ts');
       }
       if (ended) {
+        if (w.retryWithoutSidecar) return this.segment(n, signal);
         this.fail('invalid-output');
         return;
       }
@@ -478,7 +526,13 @@ export async function begin(
   }, WAIT_MS);
   try {
     type Answer =
-      | { id: string; stereo: boolean; toneMapped: boolean; hasAudio: boolean }
+      | {
+          id: string;
+          stereo: boolean;
+          toneMapped: boolean;
+          hasAudio: boolean;
+          sidecar?: number;
+        }
       | { text: string };
     const ready = Promise.withResolvers<Answer | undefined>();
     const closed = Promise.withResolvers<void>();
@@ -538,6 +592,7 @@ export async function begin(
         stereo: plan.stereo,
         toneMapped: plan.toneMap,
         hasAudio: plan.audio !== undefined,
+        sidecar: plan.sidecar?.ordinal,
       });
       await closed.promise;
     }).then(

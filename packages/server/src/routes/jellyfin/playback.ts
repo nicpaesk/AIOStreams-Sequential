@@ -60,6 +60,7 @@ import {
   type Failure,
 } from './compatibility/session.js';
 import { rememberSelection, selectionFor } from './compatibility/sources.js';
+import { captionsAt } from './compatibility/captions.js';
 import { repairCache } from './compatibility/cache.js';
 import {
   peekReadiness,
@@ -362,6 +363,7 @@ async function playbackInfo(req: Request, res: Response) {
       ...(sources[0].aiostreams as object),
       compatibility: true,
       compatibilityModes: modes,
+      compatibilityWindows: true,
       compatibilityKey: rememberSelection(
         loc.ctx.token,
         loc.ctx.scope(),
@@ -397,7 +399,7 @@ router.post(
   jf(async (req, res, ctx) => {
     const body = bodyOf(req);
     const fix = readFix(body);
-    if (!ffmpeg || (!fix && body.mode !== 'inspect')) {
+    if (!ffmpeg || (!fix && body.mode !== 'inspect' && body.mode !== 'renew')) {
       res.sendStatus(400);
       return;
     }
@@ -414,6 +416,11 @@ router.post(
     }
     res.setHeader('Cache-Control', 'private, no-store');
     const { memo, source, playKey } = selection;
+    if (body.mode === 'renew') {
+      selection.renew();
+      res.sendStatus(204);
+      return;
+    }
     if (!fix) {
       // An ordinary first play may have a zero probe wait. Join the existing
       // probe queue in the background without delaying playback or starting FFmpeg.
@@ -453,6 +460,7 @@ router.post(
     if (!modes) return failRepair(res, 'unavailable');
     if (!allowsFix(modes, fix)) return failRepair(res, 'unsupported');
     if (res.destroyed) return;
+    selection.renew();
     const cache = repairCache(memo.psid, source, fix.subtitleCodec);
     const isText = fix.mode === 'subtitle' && fix.burn === false;
     if (isText) {
@@ -466,6 +474,36 @@ router.post(
     res.once('close', () => {
       if (!res.writableFinished) disconnect.abort();
     });
+    if (isText && body.window === true && fix.subtitleCodec) {
+      const active =
+        typeof body.replace === 'string' ? sessionFor(body.replace) : undefined;
+      const shared =
+        active && active.owner === ctx.token && active.playKey === playKey
+          ? active.sidecar(
+              fix.subtitle!,
+              Math.max(0, startMs - 10_000),
+              startMs + 30_000,
+              fix.subtitleCodec
+            )
+          : undefined;
+      const page =
+        shared ??
+        (await captionsAt(
+          source,
+          playKey,
+          fix,
+          startMs,
+          cache,
+          disconnect.signal
+        ));
+      if (disconnect.signal.aborted) return;
+      if (page !== 'small') {
+        if (typeof page === 'string') return failRepair(res, page);
+        if (page.complete) cache.saveCaptions(fix.subtitle!, page.text);
+        res.json({ ...page, shared: !!shared });
+        return;
+      }
+    }
     let changedTracks = false;
     let failure: Failure = 'failed';
     let lastReport = 0;
@@ -480,6 +518,14 @@ router.post(
             if (!matchesPlaybackTracks(source, info, fix)) {
               changedTracks = true;
               return;
+            }
+            if (
+              fix.sidecar !== undefined &&
+              (!modes.text ||
+                !matchesPlaybackTracks(source, info, { subtitle: fix.sidecar }))
+            ) {
+              fix.sidecar = undefined;
+              fix.sidecarCodec = undefined;
             }
             await run(url, info);
           },

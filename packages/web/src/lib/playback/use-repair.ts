@@ -1,7 +1,13 @@
 import React from 'react';
 import { t } from '@lingui/core/macro';
 import { toast } from 'sonner';
-import { currentHost } from '@/lib/hosts';
+import { useDeviceVerification } from './use-device-verification';
+import {
+  captionFile,
+  firstCaptions,
+  type CaptionFeed,
+  type CaptionWindow,
+} from './caption-feed';
 import { verifyRepair } from './verify-repair';
 import { useLatest } from '@/hooks/use-latest';
 import { useSession } from '@/lib/jellyfin/session';
@@ -31,11 +37,18 @@ export interface Repair {
   rate: number;
   audioId?: string | null;
   subtitleId?: string | null;
+  captions?: CaptionFeed;
 }
 
 type Answer =
-  | { id: string; stereo: boolean; toneMapped: boolean; hasAudio: boolean }
-  | { text: string };
+  | {
+      id: string;
+      stereo: boolean;
+      toneMapped: boolean;
+      hasAudio: boolean;
+      sidecar?: number;
+    }
+  | CaptionWindow;
 const path = (id: string) => '/Videos/Compatibility/' + id;
 export const manifest = (id: string) => path(id) + '/index.m3u8';
 
@@ -120,8 +133,22 @@ export function useRepair(
         }
       : source;
   const known = checked.aiostreams?.mediaInfoQuality === 'probe';
+  const device = useDeviceVerification(
+    enabled,
+    checked,
+    player,
+    video,
+    repair,
+    change
+  );
+  const supported = !!source.aiostreams?.compatibilityWindows;
+  const windowed = supported && !!player.subtitleFiles?.windowed;
   const automatic =
-    enabled && setting === 'auto' && !repair && !!player.htmlVideo;
+    enabled &&
+    device.allowAutomatic &&
+    setting === 'auto' &&
+    !repair &&
+    !!player.htmlVideo;
   const caps = useCapabilities(enabled, !!player.htmlVideo);
   const prediction = automatic ? audioFix(checked, caps) : undefined;
   const current = useLatest(player);
@@ -214,6 +241,7 @@ export function useRepair(
       audioId,
       subtitleId,
       player.htmlVideo,
+      device.revision,
       repair?.id,
     ]
   );
@@ -254,6 +282,54 @@ export function useRepair(
     };
   };
 
+  const sourceId = source.Id;
+  // PlaybackInfo is scoped to one play. Renew while watching, even if a
+  // long movie is still on the original when the first fix is requested.
+  React.useEffect(() => {
+    if (!supported || !enabled) return;
+    const controller = new AbortController();
+    const timer = setInterval(() => {
+      const state = current.current.state;
+      if (!state.started || state.paused || state.error) return;
+      void client
+        .request('POST', endpoint, {
+          signal: controller.signal,
+          body: { MediaSourceId: sourceId, playKey, mode: 'renew' },
+        })
+        .catch(() => {});
+    }, 15 * 60_000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [supported, enabled, current, client, endpoint, sourceId, playKey]);
+
+  const makeFeed = (id: string, ordinal: number, job?: string): CaptionFeed => {
+    const track = subtitles[ordinal];
+    const codec = track.Codec?.toLowerCase();
+    return {
+      id,
+      ordinal,
+      label: trackLabel(track, ordinal + 1),
+      load: (position, signal, shared) =>
+        client.request<CaptionWindow>('POST', endpoint, {
+          signal,
+          body: {
+            MediaSourceId: sourceId,
+            playKey,
+            mode: 'subtitle',
+            subtitle: ordinal,
+            subtitleCodec: codec,
+            burn: false,
+            stereo: false,
+            window: true,
+            startMs: position,
+            replace: shared ? job : undefined,
+          },
+        }),
+    };
+  };
+
   const run = useLatest(async (id: string, detected?: string) => {
     if ((!enabled && id !== 'original') || (detected && pending.current))
       return;
@@ -281,6 +357,27 @@ export function useRepair(
     const sub = subtitle === undefined ? undefined : subtitles[subtitle];
     const burn = sub ? subtitleKind(sub.Codec) === 'picture' : undefined;
     const text = burn === false;
+    const tracks = current.current.subtitleTracks ?? [];
+    const own = tracks.filter((t) => t.file);
+    const selectedTrack = tracks.find((t) => t.id === subtitleId);
+    const candidate =
+      selectedTrack?.captionOrdinal ??
+      (subtitleId?.startsWith('mkv:') && own.length === subtitles.length
+        ? own.findIndex((t) => t.id === subtitleId)
+        : -1);
+    const codec = subtitles[candidate]?.Codec?.toLowerCase();
+    // Only collect plain embedded text automatically. Keep ASS styling and
+    // picture subtitles in the page renderer unless explicitly simplified.
+    const sidecar =
+      !sub &&
+      known &&
+      modes?.text &&
+      windowed &&
+      codec &&
+      (selectedTrack?.captionOrdinal !== undefined ||
+        /^(subrip|srt|webvtt|mov_text|text)$/.test(codec))
+        ? candidate
+        : undefined;
     const ordinal = text
       ? undefined
       : id === 'remux' && !copySound
@@ -293,42 +390,55 @@ export function useRepair(
           missingAudio(video.current, !!current.current.state.decodeFailure)));
     let unclaimed: string | undefined;
     try {
-      const answer = await client.request<Answer>('POST', endpoint, {
-        signal,
-        body: {
-          MediaSourceId: source.Id,
-          playKey,
-          replace: repair?.id,
-          mode: sub ? 'subtitle' : mode,
-          audio: ordinal,
-          audioCodec:
-            ordinal === undefined
-              ? undefined
-              : audio[ordinal]?.Codec?.toLowerCase(),
-          startMs: Math.max(0, Math.round(resume().at)),
-          subtitle,
-          subtitleCodec: sub?.Codec?.toLowerCase(),
-          burn,
-          allowToneMap: mode === 'colours' || (burn && hdr),
-          stereo:
-            !text &&
-            id !== 'remux' &&
-            (stereo || id === 'audio' || id === 'both'),
-          automatic: detected,
-        },
-      });
+      const existing =
+        text &&
+        tracks.find(
+          (track) =>
+            track.captionOrdinal === subtitle && track.id.startsWith('file:')
+        );
+      if (existing) {
+        current.current.setSubtitle(existing.id);
+        return;
+      }
+      const name = 'sub-' + subtitle + '.vtt';
+      const feed =
+        text && windowed ? makeFeed(name, subtitle!, repair?.id) : undefined;
+      const startMs = Math.max(0, Math.round(resume().at));
+      const answer = feed
+        ? await firstCaptions(feed, startMs, video.current, signal)
+        : await client.request<Answer>('POST', endpoint, {
+            signal,
+            body: {
+              MediaSourceId: source.Id,
+              playKey,
+              replace: repair?.id,
+              mode: sub ? 'subtitle' : mode,
+              audio: ordinal,
+              audioCodec:
+                ordinal === undefined
+                  ? undefined
+                  : audio[ordinal]?.Codec?.toLowerCase(),
+              startMs,
+              subtitle,
+              subtitleCodec: sub?.Codec?.toLowerCase(),
+              sidecar,
+              sidecarCodec: sidecar === undefined ? undefined : codec,
+              burn,
+              allowToneMap: mode === 'colours' || (burn && hdr),
+              stereo:
+                !text &&
+                id !== 'remux' &&
+                (stereo || id === 'audio' || id === 'both'),
+              automatic: detected,
+            },
+          });
       if ('id' in answer) unclaimed = answer.id;
       if (!needsFix()) return;
       if ('text' in answer) {
         const files = current.current.subtitleFiles;
         if (!text || !files) throw new Error();
-        const name = 'sub-' + subtitle + '.vtt';
-        const existing = current.current.subtitleTracks?.find(
-          (track) => track.label === name && track.id.startsWith('file:')
-        );
-        if (existing) current.current.setSubtitle(existing.id);
-        else
-          await files.add(new File([answer.text], name, { type: 'text/vtt' }));
+        if (feed) feed.initial = answer;
+        await files.add(captionFile(name, answer, feed, subtitle!));
         return;
       }
       if (
@@ -339,7 +449,7 @@ export function useRepair(
         throw new Error();
       // Keep direct playback alive while testing this exact HLS rendition at
       // the current position. Native hosts use the server's segment check.
-      if (!currentHost().player) {
+      if (device.parallelProbe) {
         for (let attempt = 0; attempt < 2; attempt++) {
           const position = resume().at;
           await verifyRepair(
@@ -364,6 +474,10 @@ export function useRepair(
         expectAudio: answer.hasAudio,
         automatic: !!detected,
         toneMapped: answer.toneMapped,
+        captions:
+          subtitleId && sidecar !== undefined && answer.sidecar === sidecar
+            ? makeFeed(subtitleId, sidecar, answer.id)
+            : undefined,
       });
       unclaimed = undefined;
     } catch (reason) {
@@ -447,6 +561,7 @@ export function useRepair(
     return () => clearTimeout(timer);
   }, [
     prediction,
+    device.revision,
     localAlternate,
     canTry,
     decodeFailure,
@@ -489,7 +604,9 @@ export function useRepair(
     options.push({ id: 'original', label: t`Restore original playback` });
   if (enabled && modes) {
     const hls =
-      (!ambiguous || !!active) && (caps?.engine !== 'browser' || caps.hls);
+      !device.remote &&
+      (!ambiguous || !!active) &&
+      (caps?.engine !== 'browser' || caps.hls);
     const directVideo =
       !known ||
       (codecName(picture?.Codec) === 'h264' &&

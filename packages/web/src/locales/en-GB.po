@@ -99,11 +99,11 @@ msgstr "Play this audio track in stereo"
 msgid "Playback compatibility"
 msgstr "Playback compatibility"
 
-#: src/lib/playback/use-repair.ts
+#: src/lib/playback/use-device-verification.ts
 msgid "Playing in SDR at the original resolution."
 msgstr "Playing in SDR at the original resolution."
 
-#: src/app/player/page.tsx
+#: src/lib/playback/use-device-verification.ts
 msgid "Playing with stereo audio."
 msgstr "Playing with stereo audio."
 
@@ -119,7 +119,7 @@ msgstr "Preparing this fix took too long. Try another version."
 msgid "Restore original playback"
 msgstr "Restore original playback"
 
-#: src/app/player/page.tsx
+#: src/lib/playback/use-device-verification.ts
 msgid "The fix couldn’t play. Returning to the original stream."
 msgstr "The fix couldn’t play. Returning to the original stream."
 

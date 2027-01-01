@@ -22,6 +22,12 @@ import {
   type PictureSurface,
   type SubtitleLayer,
 } from '@/lib/subtitles/surface';
+import {
+  captionOrdinal,
+  feedFor,
+  followCaptions,
+  type CaptionFeed,
+} from './caption-feed';
 import { ownTrackLabel } from './controller';
 import type {
   EngineFactory,
@@ -165,8 +171,10 @@ function activated(): Promise<void> {
 interface FileTrack {
   id: string;
   label: string;
-  text: string;
+  text: string | null;
   cues: SubtitleCue[];
+  feed?: CaptionFeed;
+  captionOrdinal?: number;
 }
 
 /**
@@ -199,6 +207,7 @@ export function webGpuEngine(
     let embedded: EmbeddedSubtitles | null = null;
     let ownTracks: FileSubtitle[] = [];
     let stopOwnText = () => {};
+    let follower: ReturnType<typeof followCaptions> | undefined;
     let files: FileTrack[] = [];
     let cues: SubtitleCue[] = [];
     let shownText = '';
@@ -240,7 +249,8 @@ export function webGpuEngine(
         () =>
           (
             (shown.srcObject as MediaStream | null)?.getVideoTracks()[0] as
-              CanvasCaptureMediaStreamTrack | undefined
+              | CanvasCaptureMediaStreamTrack
+              | undefined
           )?.requestFrame?.(),
         () => {}
       );
@@ -350,8 +360,9 @@ export function webGpuEngine(
           default: t.isDefault,
         })),
         ...ownTracks.map(ownSubtitleTrack),
-        ...files.map(({ id, label }) => ({
+        ...files.map(({ id, label, captionOrdinal }) => ({
           id,
+          captionOrdinal,
           type: 'subtitle' as const,
           label,
           external: true,
@@ -393,7 +404,28 @@ export function webGpuEngine(
             cues = read;
             shownAt = null;
           });
-        else cues = files.find((f) => f.id === id)?.cues ?? [];
+        else {
+          const chosen = files.find((f) => f.id === id);
+          const feed = chosen?.feed;
+          if (feed) {
+            follower = followCaptions(
+              feed,
+              (events) => {
+                for (const event of events) cues.push(event);
+                shownAt = null;
+              },
+              (reason) => {
+                ownTrackLost(reason);
+                setSubtitle(null);
+              }
+            );
+            follower.position(position - delayMs);
+            stopOwnText = () => {
+              follower?.stop();
+              follower = undefined;
+            };
+          } else cues = chosen?.cues ?? [];
+        }
       }
       followText(!!id && !layer);
       set({ subtitle: id });
@@ -489,6 +521,7 @@ export function webGpuEngine(
         onTime(ms) {
           if (!current()) return;
           position = ms;
+          follower?.position(position - delayMs);
           embedded?.setPosition(ms, null);
           emit({ type: 'position', positionMs: ms });
         },
@@ -566,6 +599,21 @@ export function webGpuEngine(
     };
 
     return {
+      playbackSignals() {
+        const stats = player?.stats();
+        return {
+          engine: 'webgpu',
+          renderedFrames: stats?.framesPresented,
+          hasVideo: stats ? !!stats.video : undefined,
+          hasAudio: stats ? !!stats.audio : undefined,
+          videoCodec: stats?.video?.Codec ?? undefined,
+          width: stats?.video?.Width ?? undefined,
+          height: stats?.video?.Height ?? undefined,
+          audioCodec: stats?.audio?.Codec ?? undefined,
+          channels: stats?.audio?.Channels ?? undefined,
+          dynamicRange: stats?.video?.VideoRangeType ?? undefined,
+        };
+      },
       load(next) {
         stop();
         const load = opening;
@@ -628,6 +676,7 @@ export function webGpuEngine(
       seek(ms) {
         player?.seek(ms);
         position = ms;
+        follower?.position(ms - delayMs, true);
         dropBase = null;
         shownAt = null;
         embedded?.setPosition(ms, null);
@@ -661,6 +710,7 @@ export function webGpuEngine(
       },
       setSubtitleDelay(ms) {
         delayMs = ms;
+        follower?.position(position - delayMs);
         shownAt = null;
         layer?.setDelay(ms);
       },
@@ -728,11 +778,25 @@ export function webGpuEngine(
       ...ownLines(() => embedded),
       subtitleFiles: {
         types: READABLE_SUBTITLE_TYPES,
+        windowed: true,
         add: async (added) => {
           checkSubtitleFile(added, READABLE_SUBTITLE_TYPES);
-          const { text, cues: read } = await readSubtitleFile(added);
+          const feed = feedFor(added);
+          const { text, cues: read } = feed
+            ? { text: null, cues: [] }
+            : await readSubtitleFile(added);
           const id = `file:${files.length}`;
-          files = [...files, { id, label: added.name, text, cues: read }];
+          files = [
+            ...files,
+            {
+              id,
+              label: added.name,
+              text,
+              cues: read,
+              feed,
+              captionOrdinal: captionOrdinal(added),
+            },
+          ];
           listTracks();
           setSubtitle(id);
         },

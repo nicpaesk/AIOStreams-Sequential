@@ -36,6 +36,7 @@ export {
   canConvertSource,
   withConversionInput,
 } from './media-info/conversion.js';
+export { readCaptionWindow } from './subtitles/window.js';
 export { requestTitleMetadata } from './media-info/lookup.js';
 export {
   onPlay,

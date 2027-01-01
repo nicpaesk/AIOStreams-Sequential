@@ -77,7 +77,7 @@ export async function publicInfo(req: Request) {
       pinSignIn: appConfig.jellyfin.pinSignIn && !!mountOf(req),
       /** A user's own sign-in address, which signs in that user alone. */
       personal: !!req.jfMount?.profile,
-      features: { ...FEATURES, ...(modes && { compatibility: 2 }) },
+      features: { ...FEATURES, ...(modes && { compatibility: 3 }) },
       // Not Branding's CustomCss, which stock clients apply too.
       css: appConfig.branding.appCustomCss || null,
       community: appConfig.community.url,

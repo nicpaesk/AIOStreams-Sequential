@@ -1,3 +1,7 @@
+import {
+  exoSignals,
+  type PlaybackSignals,
+} from '@/lib/playback/device-verification';
 import { t } from '@lingui/core/macro';
 import { fullTitle } from '@/lib/format';
 import {
@@ -124,6 +128,8 @@ export const appEngine: EngineFactory = (emit, { launched }) => {
   let file: EngineFile | null = null;
   let subtitles: ServerSubtitle[] = [];
   let tracks: AppTrack[] = [];
+  let activeAudio: string | null | undefined;
+  let listed = false;
   /** Files the user added, by the name the player lists them under. */
   const added = new Map<string, string>();
   let queued: QueuedItem | null = null;
@@ -174,12 +180,52 @@ export const appEngine: EngineFactory = (emit, { launched }) => {
   const self = {};
 
   return {
+    async playbackSignals(): Promise<PlaybackSignals> {
+      const exo = playsWithExoPlayer();
+      const selected = tracks.find(
+        (t) => t.type === 'audio' && t.id === activeAudio
+      );
+      const sample: PlaybackSignals = {
+        engine: exo ? 'exoplayer' : 'mpv',
+        audioCodec: selected?.codec,
+        hasAudio: !listed
+          ? undefined
+          : activeAudio === undefined
+            ? tracks.some((t) => t.type === 'audio')
+              ? undefined
+              : false
+            : !!selected,
+      };
+      if (!exo || external) return sample;
+      const reply = await ask({ type: 'player-stats' }, 'player-stats', {
+        timeoutMs: 1200,
+      }).catch(() => undefined);
+      if (!reply) return sample;
+      const stats = exoSignals(reply.stats);
+      return {
+        ...stats,
+        hasAudio: sample.hasAudio ?? stats.hasAudio,
+        audioCodec: stats.audioCodec ?? sample.audioCodec,
+      };
+    },
+    onOutputChange(refresh) {
+      return shell.subscribe((m) => {
+        if (
+          m.type === 'player-engine' ||
+          m.type === 'video-output' ||
+          m.type === 'audio-devices'
+        )
+          refresh();
+      });
+    },
     load(next) {
       unsubscribe();
       if (!external) loadedBy = self;
       file = next;
       subtitles = next.subtitles;
       tracks = [];
+      activeAudio = undefined;
+      listed = false;
       added.clear();
       moved = false;
       retried = false;
@@ -199,6 +245,7 @@ export const appEngine: EngineFactory = (emit, { launched }) => {
         switch (m.type) {
           case 'player-state': {
             const { positionMs, buffered, idle } = m;
+            if (m.audio !== undefined) activeAudio = m.audio;
             if (positionMs !== undefined || buffered !== undefined)
               emit({ type: 'position', positionMs, buffered });
             if (m.buffering !== undefined) buffering = m.buffering;
@@ -232,6 +279,7 @@ export const appEngine: EngineFactory = (emit, { launched }) => {
           }
           case 'player-tracks':
             tracks = m.tracks;
+            listed = true;
             emit({ type: 'tracks', tracks: engineTracks() });
             if (adopted) {
               adopted = false;

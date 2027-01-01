@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -49,10 +49,26 @@ describe.skipIf(!available)('FFmpeg compatibility output', () => {
       'aac',
       join(dir, 'movie.mp4'),
     ]);
+    await writeFile(
+      join(dir, 'lines.srt'),
+      [
+        '1\n00:00:01,000 --> 00:00:04,000\nOpening',
+        '2\n00:00:23,000 --> 00:00:26,000\nAfter seek',
+        '3\n00:00:46,000 --> 00:00:47,000\nFin',
+      ].join('\n\n') + '\n'
+    );
     await execute('ffmpeg', [
       ...args,
       '-i',
       join(dir, 'movie.mp4'),
+      '-i',
+      join(dir, 'lines.srt'),
+      '-map',
+      '0:v',
+      '-map',
+      '0:a',
+      '-map',
+      '1:s',
       '-c',
       'copy',
       join(dir, 'movie.mkv'),
@@ -83,6 +99,8 @@ describe.skipIf(!available)('FFmpeg compatibility output', () => {
         { type: 'audio', index: 1, codec: 'aac', channels },
       ],
     };
+    if (extension === 'mkv' || fix.sidecar !== undefined)
+      info.tracks.push({ type: 'subtitle', index: 2, codec: 'subrip' });
     const onFailure = vi.fn();
     const onProgress = vi.fn();
     const result = await begin(
@@ -103,8 +121,64 @@ describe.skipIf(!available)('FFmpeg compatibility output', () => {
     );
     if (!result || !('id' in result))
       throw new Error('Expected indexed session');
-    return { job: sessionFor(result.id)!, onFailure, onProgress };
+    return { job: sessionFor(result.id)!, onFailure, onProgress, result };
   }
+
+  it('shares embedded captions on the original timeline from a cold seek through EOF', async () => {
+    const { job, result } = await create('mkv', {
+      mode: 'audio',
+      sidecar: 0,
+      sidecarCodec: 'subrip',
+    });
+    try {
+      expect(result.sidecar).toBe(0);
+      expect(await job.prepare(21_000)).toBe(true);
+      expect(job.sidecar(0, 0, 10_000, 'subrip')).toBeUndefined();
+      expect(job.sidecar(1, 20_000, 28_000, 'subrip')).toBeUndefined();
+      expect(job.sidecar(0, 20_000, 28_000, 'ass')).toBeUndefined();
+      await vi.waitFor(
+        () => {
+          const partial = job.sidecar(0, 22_000, 27_000, 'subrip');
+          expect(partial?.complete).toBe(false);
+          expect(partial?.text).toMatch(
+            /00:00:23\.0\d\d --> 00:00:26\.0\d\d\nAfter seek/
+          );
+          expect(partial?.text).not.toContain('Opening');
+        },
+        { timeout: 8000 }
+      );
+      expect(await job.segment(0)).toBeDefined();
+      expect(await job.segment(4)).toBeDefined();
+      await vi.waitFor(
+        () => {
+          const all = job.sidecar(0, 0, 6000, 'subrip');
+          expect(all).toMatchObject({ fromMs: 0, toMs: 48000, complete: true });
+          expect(all?.text).toContain('Opening');
+          expect(all?.text).toContain('After seek');
+          expect(all?.text).toContain('Fin');
+        },
+        { timeout: 8000 }
+      );
+    } finally {
+      job.stop();
+    }
+  }, 40_000);
+
+  it('keeps A/V available if the optional caption output fails', async () => {
+    // The test MP4 lacks the third stream described in the stale metadata.
+    const { job } = await create('mp4', {
+      mode: 'audio',
+      sidecar: 0,
+      sidecarCodec: 'subrip',
+    });
+    try {
+      expect(await job.prepare(0)).toBe(true);
+      expect(job.sidecar(0, 0, 6000, 'subrip')).toBeUndefined();
+      expect(job.failure).toBeUndefined();
+    } finally {
+      job.stop();
+    }
+  }, 20_000);
 
   it.each(['mp4', 'mkv'])(
     'seeks to an independently decodable 10-second GOP in %s',
