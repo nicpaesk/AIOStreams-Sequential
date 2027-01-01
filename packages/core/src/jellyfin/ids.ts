@@ -323,7 +323,10 @@ export function canonicalDescriptor(d: JellyfinDescriptor): string {
 
 let pending: { id: string; payload: JellyfinDescriptor }[] = [];
 let flushTimer: NodeJS.Timeout | null = null;
-const queued = new Set<string>();
+// Redis buffers writes too. An immediate PlaybackInfo lookup can arrive
+// before either backend has the ID. Keep its descriptor until the DB commit,
+// then retain only the key for the existing write suppression window.
+const queued = new Map<string, JellyfinDescriptor | undefined>();
 const QUEUED_MAX = 50_000;
 
 function scheduleFlush() {
@@ -341,8 +344,13 @@ export async function flushPendingIds(): Promise<void> {
   if (!batch.length) return;
   try {
     await JellyfinRepository.rememberIds(batch);
+    for (const { id, payload } of batch) {
+      if (queued.get(id) === payload) queued.set(id, undefined);
+    }
   } catch (error) {
-    for (const b of batch) queued.delete(b.id);
+    for (const { id, payload } of batch) {
+      if (queued.get(id) === payload) queued.delete(id);
+    }
     logger.warn(
       {
         count: batch.length,
@@ -356,7 +364,7 @@ export async function flushPendingIds(): Promise<void> {
 function rememberHashed(id: string, d: JellyfinDescriptor) {
   if (queued.has(id)) return;
   if (queued.size >= QUEUED_MAX) queued.clear();
-  queued.add(id);
+  queued.set(id, d);
   pending.push({ id, payload: d });
   scheduleFlush();
   void idCache.set(id, d, ID_CACHE_TTL).catch(() => undefined);
@@ -476,6 +484,8 @@ export function idNeedsCatalogs(raw: string): boolean {
 async function storedDescriptor(
   hex: string
 ): Promise<JellyfinDescriptor | undefined> {
+  const writing = queued.get(hex);
+  if (writing) return { ...writing };
   const cached = await idCache.get(hex).catch(() => undefined);
   if (cached) return cached;
   const stored = await JellyfinRepository.lookupId<JellyfinDescriptor>(hex);
