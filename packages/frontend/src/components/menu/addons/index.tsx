@@ -17,6 +17,7 @@ import { StaticTabs } from '@aiostreams/ui/tabs';
 import { LuSettings } from 'react-icons/lu';
 import { Select } from '@aiostreams/ui/select';
 import { useMode } from '@/context/mode';
+import { fetchingStrategy } from '../../../../../core/src/utils/group-config';
 import { useMenu } from '@/context/menu';
 import { MdOutlineDataset, MdSubtitles } from 'react-icons/md';
 import { RiFolderDownloadFill } from 'react-icons/ri';
@@ -382,7 +383,9 @@ export function useAddonsSections({ catalogsShown = false } = {}) {
           onAddCustom={openAddCustom}
           onBrowse={() => setPage('addons', 'marketplace')}
         />
-        {userData.presets.length > 0 && mode === 'pro' && (
+        {(fetchingStrategy(userData) !== 'default' ||
+          (mode === 'pro' &&
+            (userData.presets.length > 0 || userData.parentConfig))) && (
           <AddonFetchingBehaviorCard />
         )}
       </div>

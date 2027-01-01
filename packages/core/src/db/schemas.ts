@@ -554,8 +554,9 @@ const NameableRegex = z.object({
 });
 
 const Group = z.object({
-  addons: z.array(z.string().min(1)).min(1),
-  condition: z.string().min(1).max(200),
+  addons: z.array(z.string().min(1)),
+  // The first row always runs. Only active later rows require an expression.
+  condition: streamExpressionOptional().default(''),
 });
 
 export type Group = z.infer<typeof Group>;
@@ -954,15 +955,6 @@ export const UserDataSchema = z.object({
       })
     )
     .optional(),
-  // disableGroups: z.boolean().optional(),
-  // groups: z
-  //   .array(
-  //     z.object({
-  //       addons: z.array(z.string().min(1)),
-  //       condition: z.string().min(1).max(200),
-  //     })
-  //   )
-  //   .optional(),
   dynamicAddonFetching: z
     .object({
       enabled: z.boolean().optional(),
@@ -972,15 +964,10 @@ export const UserDataSchema = z.object({
   groups: z
     .object({
       enabled: z.boolean().optional(),
-      groupings: z
-        .array(
-          z.object({
-            addons: z.array(z.string().min(1)),
-            condition: streamExpression(),
-          })
-        )
-        .optional(),
+      groupings: z.array(Group).optional(),
       behaviour: z.enum(['sequential', 'parallel']).optional(),
+      /** Sequential conditions use filtered, deduplicated candidates by default. */
+      conditionInput: z.enum(['candidates', 'batches']).optional(),
       onConditionFailure: z
         .enum(['stop', 'skip', 'includeFinished'])
         .optional(),
