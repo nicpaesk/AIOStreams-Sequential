@@ -6,12 +6,14 @@ import type { GroupTrace, PlaybackGroups } from '@aiostreams/core';
 import { Button } from '@aiostreams/ui/button';
 import { focusOn } from '@/lib/input';
 
-function statusText(row: GroupTrace) {
+function statusText(row: GroupTrace, prefetch: boolean, waiting: boolean) {
   switch (row.status) {
     case 'automatic':
-      return t`Automatic`;
+      return prefetch ? t`Shown first` : t`Automatic`;
     case 'manual':
-      return t`Manual`;
+      return prefetch ? t`Shown on request` : t`Manual`;
+    case 'hidden':
+      return waiting ? t`Waiting for results…` : t`Hidden`;
     case 'ineligible':
       return t`No applicable addons`;
     case 'stopped':
@@ -21,6 +23,31 @@ function statusText(row: GroupTrace) {
     case 'pending':
       return t`Not searched`;
   }
+}
+
+function progressText(
+  { nextGroup, remaining, prefetch }: PlaybackGroups,
+  available: boolean,
+  advancing: boolean
+) {
+  if (advancing && nextGroup !== undefined) {
+    return prefetch
+      ? t`Waiting for group ${nextGroup}…`
+      : t`Searching group ${nextGroup}…`;
+  }
+  if (!available) {
+    if (remaining) return t`Search again to continue`;
+    return prefetch ? t`All groups shown` : t`All groups searched`;
+  }
+  return prefetch
+    ? plural(remaining, {
+        one: '# group hidden',
+        other: '# groups hidden',
+      })
+    : plural(remaining, {
+        one: '# group left',
+        other: '# groups left',
+      });
 }
 
 export function GroupActions({
@@ -37,7 +64,9 @@ export function GroupActions({
   const [opened, setOpened] = React.useState(false);
   const details = React.useRef<HTMLButtonElement>(null);
   const panel = React.useId();
-  const { nextGroup, remaining, trace, token, expiresAt } = groups;
+  const { nextGroup, trace, token, expiresAt, prefetch = false } = groups;
+  const action = prefetch ? t`Show more` : t`Search next group`;
+  const hint = React.useId();
   const [expired, setExpired] = React.useState<string>();
   React.useEffect(() => {
     if (!token || !expiresAt) return;
@@ -73,18 +102,25 @@ export function GroupActions({
             ref={next}
             data-ui="versions-action"
             data-name="search-next-group"
-            aria-label={t`Search next group`}
-            title={t`Search group ${nextGroup} even if its condition was not met`}
+            aria-label={action}
+            aria-describedby={prefetch ? hint : undefined}
+            title={
+              prefetch
+                ? t`Show group ${nextGroup} when it’s ready`
+                : t`Search group ${nextGroup} even if its condition was not met`
+            }
             size="sm"
             intent="white"
             className="rounded-full"
-            leftIcon={<BiSearch />}
+            leftIcon={prefetch ? <BiChevronDown /> : <BiSearch />}
             loading={advancing}
             disabled={busy && !advancing}
             onClick={() => advance(token)}
           >
-            <Trans>Search next group</Trans>
-            <span className="ms-1.5 opacity-60">{nextGroup}</span>
+            {action}
+            {!prefetch && (
+              <span className="ms-1.5 opacity-60">{nextGroup}</span>
+            )}
           </Button>
         )}
         <Button
@@ -101,18 +137,17 @@ export function GroupActions({
           <Trans>Group details</Trans>
         </Button>
         <span className="text-xs text-[--muted]" role="status">
-          {advancing && nextGroup !== undefined
-            ? t`Searching group ${nextGroup}…`
-            : available
-              ? plural(remaining, {
-                  one: '# group left',
-                  other: '# groups left',
-                })
-              : remaining
-                ? t`Search again to continue`
-                : t`All groups searched`}
+          {progressText(groups, available, advancing)}
         </span>
       </div>
+      {prefetch && available && (
+        <p id={hint} className="text-xs text-[--muted]">
+          <Trans>
+            All groups start together. Show more reveals the next group when
+            it’s ready.
+          </Trans>
+        </p>
+      )}
       <ol
         id={panel}
         hidden={!opened}
@@ -127,17 +162,21 @@ export function GroupActions({
                 <strong>
                   <Trans>Group {group}</Trans>
                 </strong>
-                <span className="ms-2 text-gray-300">{statusText(row)}</span>
+                <span className="ms-2 text-gray-300">
+                  {statusText(row, prefetch, advancing && group === nextGroup)}
+                </span>
                 {!!row.addons.length && (
                   <div className="mt-0.5 break-words text-[--muted]">
                     {row.addons.join(', ')}
                   </div>
                 )}
               </div>
-              {count !== undefined && elapsedMs !== undefined && (
+              {(count !== undefined || elapsedMs !== undefined) && (
                 <span className="shrink-0 text-gray-300">
-                  {plural(count, { one: '# stream', other: '# streams' })} ·{' '}
-                  <Trans>{elapsedMs} ms</Trans>
+                  {count !== undefined &&
+                    plural(count, { one: '# stream', other: '# streams' })}
+                  {count !== undefined && elapsedMs !== undefined && ' · '}
+                  {elapsedMs !== undefined && <Trans>{elapsedMs} ms</Trans>}
                 </span>
               )}
             </li>

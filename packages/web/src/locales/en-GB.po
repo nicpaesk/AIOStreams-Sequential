@@ -272,6 +272,10 @@ msgid "{relay} didn't answer."
 msgstr "{relay} didn't answer."
 
 #: src/features/versions/group-actions.tsx
+msgid "{remaining, plural, one {# group hidden} other {# groups hidden}}"
+msgstr "{remaining, plural, one {# group hidden} other {# groups hidden}}"
+
+#: src/features/versions/group-actions.tsx
 msgid "{remaining, plural, one {# group left} other {# groups left}}"
 msgstr "{remaining, plural, one {# group left} other {# groups left}}"
 
@@ -713,6 +717,14 @@ msgstr "All fields"
 #: src/features/versions/group-actions.tsx
 msgid "All groups searched"
 msgstr "All groups searched"
+
+#: src/features/versions/group-actions.tsx
+msgid "All groups shown"
+msgstr "All groups shown"
+
+#: src/features/versions/group-actions.tsx
+msgid "All groups start together. Show more reveals the next group when it’s ready."
+msgstr "All groups start together. Show more reveals the next group when it’s ready."
 
 #: src/app/settings/_components/gesture-settings.tsx
 msgid "All on"
@@ -2437,6 +2449,7 @@ msgstr "Hero"
 
 #: src/app/settings/browsing.tsx
 #: src/app/settings/interface.tsx
+#: src/features/versions/group-actions.tsx
 msgid "Hidden"
 msgstr "Hidden"
 
@@ -5089,6 +5102,10 @@ msgstr "Show a skip button"
 msgid "Show episodes"
 msgstr "Show episodes"
 
+#: src/features/versions/group-actions.tsx
+msgid "Show group {nextGroup} when it’s ready"
+msgstr "Show group {nextGroup} when it’s ready"
+
 #: src/app/downloads/page.tsx
 msgid "Show in folder"
 msgstr "Show in folder"
@@ -5096,6 +5113,10 @@ msgstr "Show in folder"
 #: src/app/settings/playback.tsx
 msgid "Show messages over the video"
 msgstr "Show messages over the video"
+
+#: src/features/versions/group-actions.tsx
+msgid "Show more"
+msgstr "Show more"
 
 #: src/app/servers/page.tsx
 msgid "Show on the profile picker"
@@ -5140,6 +5161,14 @@ msgstr "Showing saved pages"
 #: src/app/settings/interface.tsx
 msgid "Shown"
 msgstr "Shown"
+
+#: src/features/versions/group-actions.tsx
+msgid "Shown first"
+msgstr "Shown first"
+
+#: src/features/versions/group-actions.tsx
+msgid "Shown on request"
+msgstr "Shown on request"
 
 #: src/app/discover/page.tsx
 #: src/app/favourites/page.tsx
@@ -6727,9 +6756,17 @@ msgstr "Waiting for {names}"
 msgid "Waiting for approval…"
 msgstr "Waiting for approval…"
 
+#: src/features/versions/group-actions.tsx
+msgid "Waiting for group {nextGroup}…"
+msgstr "Waiting for group {nextGroup}…"
+
 #: src/lib/streams/index.ts
 msgid "Waiting for peers to send…"
 msgstr "Waiting for peers to send…"
+
+#: src/features/versions/group-actions.tsx
+msgid "Waiting for results…"
+msgstr "Waiting for results…"
 
 #: src/lib/format.ts
 msgctxt "genre"

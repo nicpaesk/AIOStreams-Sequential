@@ -272,6 +272,10 @@ msgid "{relay} didn't answer."
 msgstr ""
 
 #: src/features/versions/group-actions.tsx
+msgid "{remaining, plural, one {# group hidden} other {# groups hidden}}"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
 msgid "{remaining, plural, one {# group left} other {# groups left}}"
 msgstr ""
 
@@ -712,6 +716,14 @@ msgstr ""
 
 #: src/features/versions/group-actions.tsx
 msgid "All groups searched"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "All groups shown"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "All groups start together. Show more reveals the next group when it’s ready."
 msgstr ""
 
 #: src/app/settings/_components/gesture-settings.tsx
@@ -2437,6 +2449,7 @@ msgstr ""
 
 #: src/app/settings/browsing.tsx
 #: src/app/settings/interface.tsx
+#: src/features/versions/group-actions.tsx
 msgid "Hidden"
 msgstr ""
 
@@ -5089,12 +5102,20 @@ msgstr ""
 msgid "Show episodes"
 msgstr ""
 
+#: src/features/versions/group-actions.tsx
+msgid "Show group {nextGroup} when it’s ready"
+msgstr ""
+
 #: src/app/downloads/page.tsx
 msgid "Show in folder"
 msgstr ""
 
 #: src/app/settings/playback.tsx
 msgid "Show messages over the video"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "Show more"
 msgstr ""
 
 #: src/app/servers/page.tsx
@@ -5139,6 +5160,14 @@ msgstr ""
 
 #: src/app/settings/interface.tsx
 msgid "Shown"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "Shown first"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "Shown on request"
 msgstr ""
 
 #: src/app/discover/page.tsx
@@ -6727,8 +6756,16 @@ msgstr ""
 msgid "Waiting for approval…"
 msgstr ""
 
+#: src/features/versions/group-actions.tsx
+msgid "Waiting for group {nextGroup}…"
+msgstr ""
+
 #: src/lib/streams/index.ts
 msgid "Waiting for peers to send…"
+msgstr ""
+
+#: src/features/versions/group-actions.tsx
+msgid "Waiting for results…"
 msgstr ""
 
 #: src/lib/format.ts
