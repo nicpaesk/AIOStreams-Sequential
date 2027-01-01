@@ -211,14 +211,15 @@ function MemberGrid({
     temporary: true,
   });
   const items = pages.data?.pages.flatMap((p) => p.Items ?? []) ?? [];
-  // Keyed on pages: a page can be all of one kind and none of it kept here.
+  // A watch-state refresh may cancel a page in flight without changing the
+  // page count. Recheck a still-visible sentinel after the refresh settles.
   const sentinel = useInView<HTMLDivElement>(
     () => {
-      if (pages.hasNextPage && !pages.isFetchingNextPage)
-        void pages.fetchNextPage();
+      if (pages.hasNextPage && !pages.isFetching)
+        void pages.fetchNextPage({ cancelRefetch: false });
     },
     '800px',
-    [pages.data?.pages.length, parentId, types, genre, filter]
+    [pages.dataUpdatedAt, pages.isRefetching, parentId, types, genre, filter]
   );
   return (
     <>
