@@ -16,6 +16,10 @@ msgid "Audio may not play here"
 msgstr "Audio may not play here"
 
 #: src/lib/playback/use-repair.ts
+msgid "Burn into SDR video with stereo audio"
+msgstr "Burn into SDR video with stereo audio"
+
+#: src/lib/playback/use-repair.ts
 msgid "Burn into the video for this play"
 msgstr "Burn into the video for this play"
 
@@ -24,8 +28,16 @@ msgid "Burn into the video in SDR"
 msgstr "Burn into the video in SDR"
 
 #: src/lib/playback/use-repair.ts
+msgid "Burn into the video with stereo audio"
+msgstr "Burn into the video with stereo audio"
+
+#: src/lib/playback/use-repair.ts
 msgid "Convert HDR to SDR at the same resolution"
 msgstr "Convert HDR to SDR at the same resolution"
+
+#: src/lib/playback/use-repair.ts
+msgid "Convert HDR to SDR with stereo audio at the same resolution"
+msgstr "Convert HDR to SDR with stereo audio at the same resolution"
 
 #: src/lib/playback/use-repair.ts
 msgid "Convert to H.264 at the same resolution"
@@ -60,16 +72,16 @@ msgid "Fix washed-out colours"
 msgstr "Fix washed-out colours"
 
 #: src/lib/playback/use-repair.ts
-msgid "H.264 video with stereo audio"
-msgstr "H.264 video with stereo audio"
+msgid "H.264 video at the same resolution with stereo audio"
+msgstr "H.264 video at the same resolution with stereo audio"
 
 #: src/lib/playback/use-repair.ts
 msgid "Keep the original video and audio"
 msgstr "Keep the original video and audio"
 
 #: src/features/versions/version-list.tsx
-msgid "Likely to play here"
-msgstr "Likely to play here"
+msgid "Listed codecs look compatible"
+msgstr "Listed codecs look compatible"
 
 #: src/app/settings/player.tsx
 msgid "Manual fixes only"
@@ -91,13 +103,29 @@ msgstr "Playback compatibility"
 msgid "Playing in SDR at the original resolution."
 msgstr "Playing in SDR at the original resolution."
 
+#: src/app/player/page.tsx
+msgid "Playing with stereo audio."
+msgstr "Playing with stereo audio."
+
 #: src/lib/playback/use-repair.ts
 msgid "Preparing playback…"
 msgstr "Preparing playback…"
 
 #: src/lib/playback/use-repair.ts
+msgid "Preparing this fix took too long. Try another version."
+msgstr "Preparing this fix took too long. Try another version."
+
+#: src/lib/playback/use-repair.ts
 msgid "Restore original playback"
 msgstr "Restore original playback"
+
+#: src/app/player/page.tsx
+msgid "The fix couldn’t play. Returning to the original stream."
+msgstr "The fix couldn’t play. Returning to the original stream."
+
+#: src/lib/playback/use-repair.ts
+msgid "The server is busy. Try again shortly."
+msgstr "The server is busy. Try again shortly."
 
 #. Follows "Playback failed:"
 #: src/lib/playback/video.ts
@@ -105,8 +133,16 @@ msgid "this browser cannot play this version. Try another version, an external p
 msgstr "this browser cannot play this version. Try another version, an external player or the desktop app."
 
 #: src/lib/playback/use-repair.ts
+msgid "This fix couldn’t be verified. Playback was left unchanged."
+msgstr "This fix couldn’t be verified. Playback was left unchanged."
+
+#: src/lib/playback/use-repair.ts
 msgid "This fix is unavailable. Try another version."
 msgstr "This fix is unavailable. Try another version."
+
+#: src/lib/playback/use-repair.ts
+msgid "This play has expired. Reopen this version to try again."
+msgstr "This play has expired. Reopen this version to try again."
 
 #: src/lib/playback/use-repair.ts
 msgid "Try a different container"
@@ -117,8 +153,8 @@ msgid "Use plain text without re-encoding video"
 msgstr "Use plain text without re-encoding video"
 
 #: src/lib/playback/use-repair.ts
-msgid "Using stereo audio. Choose Fix playback to restore the original."
-msgstr "Using stereo audio. Choose Fix playback to restore the original."
+msgid "Use the matching AAC track without re-encoding"
+msgstr "Use the matching AAC track without re-encoding"
 
 #: src/features/versions/version-list.tsx
 msgid "Video may not play here"

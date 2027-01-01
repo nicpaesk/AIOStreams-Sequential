@@ -10,19 +10,42 @@ export interface Fix {
   audio?: number;
   subtitle?: number;
   stereo?: boolean;
+  burn?: boolean;
+  allowToneMap?: boolean;
+  audioCodec?: string;
+  subtitleCodec?: string;
   /** A prediction made by the browser must agree with the actual audio. */
   automatic?: string;
 }
 
 export function readFix(body: Record<string, unknown>): Fix | undefined {
-  const { mode, audio, subtitle, stereo, automatic } = body;
+  const {
+    mode,
+    audio,
+    subtitle,
+    stereo,
+    automatic,
+    burn,
+    allowToneMap,
+    audioCodec,
+    subtitleCodec,
+  } = body;
   const ordinal = (n: unknown) =>
     typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 256;
+  const codec = (value: unknown): value is string =>
+    typeof value === 'string' && /^[a-z0-9_]{1,48}$/.test(value);
   if (
     !MODES.some((m) => m === mode) ||
     (audio !== undefined && !ordinal(audio)) ||
-    (mode === 'subtitle' ? !ordinal(subtitle) : subtitle !== undefined) ||
+    (mode === 'subtitle'
+      ? !ordinal(subtitle) || typeof burn !== 'boolean'
+      : subtitle !== undefined ||
+        burn !== undefined ||
+        subtitleCodec !== undefined) ||
+    (audioCodec !== undefined && !codec(audioCodec)) ||
+    (subtitleCodec !== undefined && !codec(subtitleCodec)) ||
     (stereo !== undefined && typeof stereo !== 'boolean') ||
+    (allowToneMap !== undefined && typeof allowToneMap !== 'boolean') ||
     (automatic !== undefined &&
       (mode !== 'audio' ||
         typeof automatic !== 'string' ||
@@ -35,6 +58,10 @@ export function readFix(body: Record<string, unknown>): Fix | undefined {
     subtitle: subtitle as number | undefined,
     stereo,
     automatic,
+    allowToneMap,
+    burn: burn as boolean | undefined,
+    audioCodec,
+    subtitleCodec,
   };
 }
 
@@ -47,7 +74,9 @@ export interface Plan {
   encode: boolean;
   stereo: boolean;
   toneMap: boolean;
-  hevc: boolean;
+  width?: number;
+  height?: number;
+  channels?: number;
 }
 
 export function planFor(info: MediaInfoRecord, fix: Fix): Plan | undefined {
@@ -57,14 +86,15 @@ export function planFor(info: MediaInfoRecord, fix: Fix): Plan | undefined {
     fix.audio === undefined
       ? (sounds.find((t) => t.default) ?? sounds[0])
       : sounds[fix.audio];
-  const duration = info.duration;
+  const duration = video?.duration ?? info.duration;
   if (
     !video ||
     !duration ||
     !Number.isFinite(duration) ||
     duration <= 0 ||
     duration > MAX_SECONDS ||
-    (fix.audio !== undefined && !sound)
+    (fix.audio !== undefined && !sound) ||
+    (fix.audioCodec && fix.audioCodec !== sound?.codec)
   )
     return;
   const hdr =
@@ -84,38 +114,75 @@ export function planFor(info: MediaInfoRecord, fix: Fix): Plan | undefined {
     duration,
     video: video.index,
     audio: sound?.index,
-    hevc: video.codec === 'hevc',
+    width: video.width,
+    height: video.height,
+    channels: sound?.channels,
     stereo: fix.mode === 'audio' || !!fix.stereo,
     encode: fix.mode === 'video' || fix.mode === 'colours',
     toneMap: false,
   };
   if (fix.mode === 'subtitle') {
     const sub = info.tracks.filter((t) => t.type === 'subtitle')[fix.subtitle!];
-    if (!sub?.codec) return;
+    if (!sub?.codec || (fix.subtitleCodec && fix.subtitleCodec !== sub.codec))
+      return;
     if (/^(?:hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle)$/.test(sub.codec)) {
+      if (
+        fix.burn !== true ||
+        !Number.isSafeInteger(video.width) ||
+        !Number.isSafeInteger(video.height) ||
+        !video.width ||
+        !video.height
+      )
+        return;
       plan.picture = sub.index;
       plan.encode = true;
     } else if (
       /^(?:ass|ssa|subrip|srt|mov_text|webvtt|text)$/.test(sub.codec)
     ) {
+      if (fix.burn !== false || fix.stereo) return;
       plan.text = sub.index;
       return plan;
     } else return;
   }
   if (plan.stereo && !sound) return;
-  // MPEG-TS cannot carry arbitrary video (for example AV1) for these players.
+  // The client loads MPEG-TS containing AVC + optional AAC. A request to
+  // repair one track cannot silently change the other one.
   if (
-    !plan.encode &&
-    !['h264', 'hevc', 'mpeg2video'].includes(video.codec ?? '')
+    !plan.stereo &&
+    sound &&
+    (sound.codec !== 'aac' ||
+      (sound.profile && !['LC', 'HE-AAC', 'HE-AACv2'].includes(sound.profile)))
   )
     return;
-  // A Dolby Vision profile 5 signal cannot be treated as an HDR10 base layer.
-  if (plan.encode && video.dvProfile === 5) return;
+  if (
+    !plan.encode &&
+    (video.codec !== 'h264' ||
+      (video.bitDepth ?? 8) > 8 ||
+      (video.pixelFormat && !/^yuvj?420p$/.test(video.pixelFormat)) ||
+      hdr)
+  )
+    return;
+  // Do not guess missing matrix/primaries or process a Dolby Vision signal
+  // without a compatible HDR10 base layer.
+  if (
+    video.dvProfile !== undefined &&
+    (!hdr || video.dvProfile === 5 || video.dvCompatibilityId !== 1)
+  )
+    return;
+  if (hdr && fix.mode !== 'colours' && !fix.allowToneMap) return;
+  if (
+    hdr &&
+    (video.colorPrimaries !== 'bt2020' || video.colorSpace !== 'bt2020nc')
+  )
+    return;
+  if (!hdr && (video.hdr10Plus || video.hdr?.length)) return;
   plan.toneMap = plan.encode && hdr;
   return plan;
 }
 
-// No quality ladder, input height cap, scale filter or video bitrate target.
+export const TONE_MAP_FILTER =
+  'zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,';
+
 export function inputArgs(url: string) {
   return [
     '-nostdin',
@@ -131,22 +198,67 @@ export function inputArgs(url: string) {
   ];
 }
 
-export function hlsArgs(url: string, p: Plan, first: number): string[] {
-  const seconds = String(first * SEGMENT_SECONDS);
+// Timeline includes the exclusive end. The same cuts drive the VOD playlist,
+// seek lookup and muxer. Each copy cut must actually be a sync sample.
+export function cutsFor(duration: number, keys?: readonly number[]) {
+  const cuts = [0];
+  if (keys) {
+    if (
+      !keys.length ||
+      !Number.isFinite(keys[0]) ||
+      keys[0] < 0 ||
+      keys[0] > 0.25
+    )
+      throw new Error('Missing opening keyframe');
+    for (let i = 1; i < keys.length; i++) {
+      const time = keys[i] - keys[0];
+      if (
+        !Number.isFinite(time) ||
+        keys[i] <= keys[i - 1] ||
+        time > duration + 0.1
+      )
+        throw new Error('Invalid video index');
+      if (
+        time >= cuts.at(-1)! + SEGMENT_SECONDS - 0.001 &&
+        time < duration - 0.1
+      )
+        cuts.push(time);
+    }
+  } else {
+    for (let t = SEGMENT_SECONDS; t < duration - 0.1; t += SEGMENT_SECONDS)
+      cuts.push(t);
+  }
+  cuts.push(duration);
+  if (cuts.some((t, i) => i > 0 && t - cuts[i - 1] > 30))
+    throw new Error('Sparse video index');
+  return cuts;
+}
+export function hlsArgs(
+  url: string,
+  p: Plan,
+  first: number,
+  cuts = cutsFor(p.duration)
+): string[] {
+  // A small positive offset avoids landing in the preceding GOP when the
+  // container's start time differs from the first video PTS by an audio frame.
+  const seek = cuts[first] + (first && !p.encode ? 0.25 : 0);
   const args = [
-    ...(first ? ['-ss', seconds] : []),
+    ...(first
+      ? ['-ss', String(seek), ...(!p.encode ? ['-noaccurate_seek'] : [])]
+      : []),
     ...inputArgs(url),
+    '-progress',
+    'pipe:1',
+    '-nostats',
     '-map_metadata',
     '-1',
     '-map_chapters',
     '-1',
   ];
-  // Input seeking may land on the preceding keyframe. Drop negative
-  // timestamps before segmenting so a seek cannot shift the timeline.
-  if (first && !p.encode) args.push('-ss', '0', '-copyinkf');
-  const colour =
-    'zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,';
-  const filter = (p.toneMap ? colour : '') + 'format=yuv420p';
+  // With encoded video the demuxer can return seconds of preroll before the
+  // requested frame. Trim copied audio at the output as well.
+  if (first && p.encode) args.push('-ss', '0');
+  const filter = (p.toneMap ? TONE_MAP_FILTER : '') + 'format=yuv420p';
   if (p.picture !== undefined) {
     args.push(
       '-filter_complex',
@@ -154,9 +266,13 @@ export function hlsArgs(url: string, p: Plan, first: number): string[] {
         p.video +
         ']' +
         filter +
-        '[base];[base][0:' +
+        '[base];[0:' +
         p.picture +
-        ']overlay=eof_action=pass[v]',
+        ']scale=' +
+        p.width +
+        ':' +
+        p.height +
+        ':flags=bilinear[sub];[base][sub]overlay=eof_action=pass[v]',
       '-map',
       '[v]'
     );
@@ -193,46 +309,54 @@ export function hlsArgs(url: string, p: Plan, first: number): string[] {
       );
   } else {
     args.push('-c:v', 'copy');
-    if (p.hevc) args.push('-tag:v', 'hvc1');
   }
   if (p.stereo) args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');
   else args.push('-c:a', 'copy');
+  // Use the segment muxer's CSV as a completion journal. It closes each
+  // segment before publishing its line. Never serve a file based on stat alone.
+  const offsets = cuts
+    .slice(first + 1, -1)
+    .map((time) => (time - cuts[first]).toFixed(4));
   return args.concat(
-    '-output_ts_offset',
-    seconds,
+    '-avoid_negative_ts',
+    'disabled',
     '-f',
-    'hls',
-    '-hls_time',
-    String(SEGMENT_SECONDS),
-    '-hls_list_size',
-    '0',
-    '-start_number',
+    'segment',
+    '-segment_format',
+    'mpegts',
+    '-segment_format_options',
+    'avoid_negative_ts=disabled:output_ts_offset=' + seek,
+    ...(offsets.length
+      ? [
+          '-segment_times',
+          offsets.join(','),
+          '-segment_time_delta',
+          p.encode ? '0.05' : '0.001',
+        ]
+      : ['-segment_time', String(MAX_SECONDS)]),
+    '-segment_start_number',
     String(first),
-    '-hls_flags',
-    p.encode ? 'temp_file' : 'temp_file+split_by_time',
-    '-hls_segment_filename',
-    '%d.ts',
-    'index.m3u8'
+    '-segment_list',
+    'complete.csv',
+    '%d.ts'
   );
 }
 
-// Container padding can extend a file by a few audio samples past a cut.
 export function segmentCount(duration: number) {
   return Math.max(1, Math.ceil((duration - 0.1) / SEGMENT_SECONDS));
 }
 
-export function playlist(duration: number) {
+export function playlist(duration: number, cuts = cutsFor(duration)) {
+  const lengths = cuts.slice(1).map((t, i) => t - cuts[i]);
   const lines = [
     '#EXTM3U',
-    '#EXT-X-VERSION:3',
+    '#EXT-X-VERSION:6',
     '#EXT-X-PLAYLIST-TYPE:VOD',
-    '#EXT-X-TARGETDURATION:' + SEGMENT_SECONDS,
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+    '#EXT-X-TARGETDURATION:' + Math.ceil(Math.max(...lengths)),
     '#EXT-X-MEDIA-SEQUENCE:0',
   ];
-  const count = segmentCount(duration);
-  for (let i = 0; i < count; i++) {
-    const length =
-      i === count - 1 ? duration - i * SEGMENT_SECONDS : SEGMENT_SECONDS;
+  for (const [i, length] of lengths.entries()) {
     lines.push('#EXTINF:' + length.toFixed(4) + ',', i + '.ts');
   }
   return [...lines, '#EXT-X-ENDLIST', ''].join('\n');

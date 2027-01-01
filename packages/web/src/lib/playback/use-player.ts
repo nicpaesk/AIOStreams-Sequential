@@ -188,6 +188,7 @@ export function usePlayer(
   const fileFor = (from: number): EngineFile => ({
     url,
     headers: opts.headers,
+    originalSubtitles: opts.originalSubtitles,
     startMs: from,
     paused: opts.startPaused,
     item: opts.item,
@@ -260,6 +261,8 @@ export function usePlayer(
 
   const settingsPick = React.useRef<string | null>(null);
   const resumed = React.useRef(false);
+  const loadedFiles = React.useRef(new WeakSet<PlayerEngine>());
+  const generation = React.useRef(0);
   const pickTracks = (subtitleOnly = false) => {
     const { tracks, audio, subtitle } = live.current;
     const shown = shownSubtitle(tracks, subtitle, timing.retimed);
@@ -327,6 +330,32 @@ export function usePlayer(
       case 'chapters':
         return setChapters(event.chapters);
       case 'loaded': {
+        // Page engines number added files in insertion order. Rebuild that
+        // list before resolving the saved track ID, once per engine.
+        const target = active.current;
+        const files = latest.current.addedSubtitles?.current;
+        const add = target.subtitleFiles?.add;
+        if (add && files?.length && !loadedFiles.current.has(target)) {
+          loadedFiles.current.add(target);
+          const opened = generation.current;
+          const current = () =>
+            active.current === target && generation.current === opened;
+          const restore = async () => {
+            for (const file of files.slice()) {
+              if (!current()) return;
+              await add(file);
+            }
+          };
+          // Stop at an unreadable file so a later one cannot take its ID.
+          void restore()
+            .catch(() => {})
+            .then(() => {
+              if (!current()) return;
+              target.setSubtitle(null);
+              handle.current({ type: 'loaded' });
+            });
+          return;
+        }
         patch({ loaded: true });
         const kept = carried.current;
         carried.current = null;
@@ -494,7 +523,10 @@ export function usePlayer(
     if (file.volume) patch(file.volume);
     carried.current = null;
     (engineAt.current ? use(0) : active.current).load(file);
-    return () => active.current.close();
+    return () => {
+      generation.current++;
+      active.current.close();
+    };
     // Reloading restarts playback, so only a new url or start does it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, startMs]);
@@ -586,7 +618,8 @@ export function usePlayer(
   });
   const { shown, retimed } = timing;
   const subtitleTracks = tracks.filter((t) => t.type === 'subtitle');
-  const { stats } = engine;
+  const { stats, subtitleFiles } = engine;
+  const { addedSubtitles } = opts;
   return {
     htmlVideo: engine.htmlVideo,
     state: { ...state, subtitle: shown },
@@ -635,7 +668,20 @@ export function usePlayer(
       return text === null ? null : plainLines(parseSubtitle(text));
     },
     autoSync: timing.autoSync,
-    subtitleFiles: engine.subtitleFiles,
+    subtitleFiles:
+      subtitleFiles && addedSubtitles
+        ? {
+            types: subtitleFiles.types,
+            async add(file) {
+              const opened = generation.current;
+              await subtitleFiles.add(file);
+              if (active.current !== engine || generation.current !== opened)
+                return;
+              loadedFiles.current.add(engine);
+              addedSubtitles.current.push(file);
+            },
+          }
+        : subtitleFiles,
     toggleFullscreen:
       engine.toggleFullscreen && (() => engine.toggleFullscreen!()),
     togglePictureInPicture:

@@ -8,6 +8,7 @@ const FRAME_SAMPLE = 5;
 const MAX_TEXT = 512;
 
 interface FfprobeStream {
+  duration?: string;
   index: number;
   codec_type?: string;
   codec_name?: string;
@@ -145,6 +146,14 @@ interface FrameFacts {
   hdr10Plus: Set<number>;
 }
 
+function streamDuration(stream: FfprobeStream): number | undefined {
+  const seconds = number(stream.duration);
+  if (seconds !== undefined) return seconds;
+  const tag = stream.tags?.DURATION ?? stream.tags?.duration;
+  const time = tag?.match(/^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$/);
+  return time ? number(+time[1] * 3600 + +time[2] * 60 + +time[3]) : undefined;
+}
+
 function toTrack(
   stream: FfprobeStream,
   frames: FrameFacts | undefined
@@ -152,6 +161,7 @@ function toTrack(
   const flag = (name: string) => stream.disposition?.[name] === 1 || undefined;
   const common = {
     index: stream.index,
+    duration: streamDuration(stream),
     codec: text(stream.codec_name),
     profile: text(stream.profile),
     language: text(stream.tags?.language),

@@ -3,6 +3,7 @@ import {
   allSourcesOf,
   applyStoredMediaInfo,
   canConvertSource,
+  matchesPlaybackTracks,
   withConversionInput,
   chooseReleaseFile,
   config as appConfig,
@@ -52,7 +53,20 @@ import {
   resolvePlayback,
 } from './resolve.js';
 
-import { begin, ffmpeg, sessionFor } from './compatibility/session.js';
+import {
+  begin,
+  ffmpeg,
+  sessionFor,
+  type Failure,
+} from './compatibility/session.js';
+import { rememberSelection, selectionFor } from './compatibility/sources.js';
+import { repairCache } from './compatibility/cache.js';
+import {
+  peekReadiness,
+  readiness,
+  allowsPlan,
+  allowsFix,
+} from './compatibility/readiness.js';
 import { readFix } from './compatibility/plan.js';
 
 const logger = createLogger('jellyfin');
@@ -339,10 +353,22 @@ async function playbackInfo(req: Request, res: Response) {
     fields: fieldsOf(req),
   });
   // Per-response only. Never mark the original unplayable or trigger Jellyfin's bitrate ladder.
-  if (ffmpeg && named && canConvertSource(named) && sources[0]?.aiostreams) {
+  const modes =
+    ffmpeg && req.jf && named && canConvertSource(named)
+      ? peekReadiness(appConfig.mediaInfo.ffprobePath)
+      : undefined;
+  if (modes && named && sources[0]?.aiostreams) {
     sources[0].aiostreams = {
       ...(sources[0].aiostreams as object),
       compatibility: true,
+      compatibilityModes: modes,
+      compatibilityKey: rememberSelection(
+        loc.ctx.token,
+        loc.ctx.scope(),
+        param(req, 'itemId'),
+        memo,
+        named
+      ),
     };
   }
   res.json({ MediaSources: sources, PlaySessionId: memo.psid });
@@ -351,6 +377,20 @@ async function playbackInfo(req: Request, res: Response) {
 router.get('/Items/:itemId/PlaybackInfo', jfOptional(playbackInfo));
 router.post('/Items/:itemId/PlaybackInfo', jfOptional(playbackInfo));
 router.get('/Items/:itemId/MediaSources', jfOptional(playbackInfo));
+
+function failRepair(res: Response, reason: Failure) {
+  if (res.destroyed || res.headersSent) return;
+  if (reason === 'busy') res.setHeader('Retry-After', '5');
+  const status: Record<Failure, number> = {
+    busy: 429,
+    unavailable: 503,
+    timeout: 408,
+    unsupported: 422,
+    'invalid-output': 422,
+    failed: 409,
+  };
+  res.status(status[reason]).json({ Code: reason });
+}
 
 router.post(
   '/Items/:itemId/Compatibility',
@@ -361,31 +401,43 @@ router.post(
       res.sendStatus(400);
       return;
     }
-    const loc = await locate(req, param(req, 'itemId'));
-    const memo = loc?.memo;
-    const source = memo?.sources.find((s) => s.msid === loc?.requestedMsid);
-    if (!memo || !source || !canConvertSource(source)) {
+    const selection = selectionFor(
+      ctx.token,
+      ctx.scope(),
+      param(req, 'itemId'),
+      body.MediaSourceId,
+      body.playKey
+    );
+    if (!selection || !canConvertSource(selection.source)) {
       res.sendStatus(404);
       return;
     }
+    res.setHeader('Cache-Control', 'private, no-store');
+    const { memo, source, playKey } = selection;
     if (!fix) {
       // An ordinary first play may have a zero probe wait. Join the existing
       // probe queue in the background without delaying playback or starting FFmpeg.
-      const copy = { ...source };
+      const copy = structuredClone(source);
       await applyStoredMediaInfo(copy, memo.titleMetadata, {
         waitMs: 8000,
         clientIp: ctx.userData.ip,
       }).catch(() => false);
       if (copy.extension.mediaInfoQuality !== 'probe') {
-        res.json([]);
+        res.json({ MediaStreams: [] });
         return;
       }
+      // Keep exactly the probed identities shown to this player for the next request.
+      source.parsedFile = copy.parsedFile;
+      source.extension = copy.extension;
       const [inspected] = mediaSourcesFrom(req, ctx, memo, {
         firstId: copy.msid,
         offered: [copy],
         tracks: await trackPreferences(ctx),
       });
-      res.json(inspected.MediaStreams.filter((s) => !s.IsExternal));
+      res.json({
+        MediaStreams: inspected.MediaStreams.filter((s) => !s.IsExternal),
+        DefaultAudioStreamIndex: inspected.DefaultAudioStreamIndex,
+      });
       return;
     }
     const startMs = body.startMs ?? 0;
@@ -397,35 +449,78 @@ router.post(
       res.sendStatus(400);
       return;
     }
+    const modes = await readiness(appConfig.mediaInfo.ffprobePath);
+    if (!modes) return failRepair(res, 'unavailable');
+    if (!allowsFix(modes, fix)) return failRepair(res, 'unsupported');
+    if (res.destroyed) return;
+    const cache = repairCache(memo.psid, source, fix.subtitleCodec);
+    const isText = fix.mode === 'subtitle' && fix.burn === false;
+    if (isText) {
+      const text = cache.captions(fix.subtitle!);
+      if (text) {
+        res.json({ text });
+        return;
+      }
+    }
     const disconnect = new AbortController();
     res.once('close', () => {
       if (!res.writableFinished) disconnect.abort();
     });
+    let changedTracks = false;
+    let failure: Failure = 'failed';
+    let lastReport = 0;
     const result = await begin(
       ctx.token,
       fix,
-      (signal, run) => withConversionInput(source, signal, run),
-      disconnect.signal
-    );
-    if (!result) {
-      res.sendStatus(409);
-      return;
-    }
-    if ('id' in result) {
-      // Leave the original playing until the requested segment actually exists.
-      const job = sessionFor(result.id);
-      const stop = () => job?.stop();
-      disconnect.signal.addEventListener('abort', stop, { once: true });
-      const ready =
-        !res.destroyed && (await job?.prepare(startMs).catch(() => false));
-      disconnect.signal.removeEventListener('abort', stop);
-      if (!ready || res.destroyed) {
-        stop();
-        if (!res.destroyed) res.sendStatus(409);
-        return;
+      (signal, run) =>
+        withConversionInput(
+          source,
+          signal,
+          async (url, info) => {
+            if (!matchesPlaybackTracks(source, info, fix)) {
+              changedTracks = true;
+              return;
+            }
+            await run(url, info);
+          },
+          cache,
+          isText ? () => disconnect.abort() : undefined
+        ),
+      disconnect.signal,
+      {
+        ffprobe: appConfig.mediaInfo.ffprobePath,
+        replace: typeof body.replace === 'string' ? body.replace : undefined,
+        playKey,
+        allowsPlan: (plan) => allowsPlan(modes, plan),
+        onFailure: (reason) => {
+          failure = reason;
+        },
+        onProgress: ({ seconds, speed, frame }) => {
+          if (Date.now() - lastReport < 30_000) return;
+          lastReport = Date.now();
+          logger.debug(
+            `Playback fix ${fix.mode} at ${seconds}s, ${speed ?? '?'}x, frame ${frame ?? '?'}`
+          );
+        },
       }
+    );
+    if (!result)
+      return failRepair(res, changedTracks ? 'unsupported' : failure);
+    if ('id' in result) {
+      const job = sessionFor(result.id);
+      const ready =
+        job &&
+        !res.destroyed &&
+        (await job.prepare(startMs, disconnect.signal).catch(() => false));
+      if (!ready || res.destroyed || disconnect.signal.aborted) {
+        job?.stop();
+        return failRepair(res, job?.failure ?? failure);
+      }
+    } else if (isText && !disconnect.signal.aborted) {
+      cache.saveCaptions(fix.subtitle!, result.text);
     }
-    res.json(result);
+    if (!res.destroyed && !disconnect.signal.aborted) res.json(result);
+    else failRepair(res, 'failed');
   })
 );
 
@@ -448,13 +543,20 @@ router.get('/Videos/Compatibility/:key/:part', async (req, res) => {
     res.sendStatus(404);
     return;
   }
-  const file = await job.segment(parseInt(part, 10)).catch(() => undefined);
+  const request = new AbortController();
+  res.once('close', () => {
+    if (!res.writableFinished) request.abort();
+  });
+  const file = await job
+    .segment(parseInt(part, 10), request.signal)
+    .catch(() => undefined);
+  if (res.destroyed) return;
   if (!file) {
     res.sendStatus(404);
     return;
   }
   res.type('video/mp2t').sendFile(file, { cacheControl: false }, (error) => {
-    if (error && !res.headersSent) res.sendStatus(404);
+    if (error && !res.destroyed && !res.headersSent) res.sendStatus(404);
   });
 });
 
@@ -462,7 +564,11 @@ router.post(
   '/Videos/Compatibility/:key',
   jf((req, res, ctx) => {
     const job = sessionFor(param(req, 'key'));
-    if (job && job.owner === ctx.token) job.touch();
+    if (!job || job.owner !== ctx.token) {
+      res.sendStatus(404);
+      return;
+    }
+    job.touch();
     res.sendStatus(204);
   })
 );

@@ -160,9 +160,11 @@ The tracks a version starts on follow each profile's audio and subtitle language
 
 The browser checks its own playback support while you browse. Hints beside versions are estimates. The player tries the original file first, including on an SDR screen or stereo speakers, where it may handle HDR and surround audio locally. Each device checks for itself. There is no setup test.
 
-On a supported instance, choose **Settings → Player → Playback compatibility**. **Automatic** can switch to stereo if the browser reports an unsupported audio codec, the server verifies a single matching track with H.264 video, and playback fails to decode or produces no decoded audio. **Manual fixes only** leaves that choice to you. **Off** disables these fixes on this device.
+Choose **Settings → Player → Playback compatibility** on each device. **Automatic** tries the original first. When the browser reports an unsupported audio codec and fails to decode sound, the player can select an existing AAC track in the same language and role. For an eligible file with a single incompatible audio track and compatible H.264 video, it can also request stereo AAC while keeping the video. Automatic server switching requires a browser that reports decoded audio bytes. **Manual fixes only** leaves the choice to you. **Off** cancels pending fixes and returns to the original stream.
 
-**Fix playback** in the player offers options for this version. Try another container to keep both tracks unchanged, or fix the sound alone to keep the video. If colours look wrong, choose the HDR fix. Video conversion keeps the original resolution and may change visual quality. It can take substantial CPU time, especially at 4K. There is no mobile quality or bitrate preset.
+The server checks the actual output segment. Before switching, the browser plays a short muted sample of that rendition at the current position. It checks for advancing video and audio when the original has sound. For manual fixes where decoded byte counts are unavailable, it checks that the player found the audio track. These checks cannot confirm the sound coming out of a speaker. Native app players use the server check and monitor startup. If startup fails, the player returns to the original once.
+
+**Fix playback** in the player offers options for this version. Try another container to keep the video and use a compatible audio track, or fix the sound alone to keep the video. The player tells you when a video fix also needs stereo audio. If colours look wrong, choose the HDR fix. Video conversion keeps the original resolution and may change visual quality. It can take substantial CPU time, especially at 4K. There is no mobile quality or bitrate preset.
 
 The player normally draws subtitles locally. For a known embedded track, a text fix adds plain WebVTT and can lose styling. A picture subtitle fix burns the selected track into the video for this play. Already hardcoded subtitles are part of the picture. **Restore original playback** switches back near the current position. For a text fix, change or turn off subtitles in the subtitle menu.
 
@@ -265,7 +267,7 @@ What a tool can't get from AIOStreams:
 
 ### Enabling playback fixes
 
-This is opt-in. Set `COMPATIBILITY_FFMPEG` to an executable path and restart the server. Use a full FFmpeg build with libx264, AAC, zscale, tonemap, overlay, WebVTT and HLS. The Docker image includes ffprobe. Mount a matching static FFmpeg binary read-only in the container. For example, add these entries to the existing service and keep its other environment variables and volumes.
+This is opt-in. Set `COMPATIBILITY_FFMPEG` to an executable path and restart the server. Use a full FFmpeg build with lavfi, libx264, AAC, zscale, tonemap, overlay, WebVTT, the segment muxer and MPEG-TS. The server runs short local samples and advertises the operations that pass. It checks each requested plan against the actual source too. The Docker image includes ffprobe. Mount a matching static FFmpeg binary read-only in the container. For example, add these entries to the existing service and keep its other environment variables and volumes.
 
 ```yaml
 environment:
@@ -274,7 +276,11 @@ volumes:
   - ./ffmpeg:/usr/local/bin/ffmpeg:ro
 ```
 
-The service needs a writable temporary directory. Each server process accepts up to two concurrent jobs, monitors a 512 MiB temporary window per job and expires jobs after two minutes without requests. Keep a play on one server process. Use HTTPS and keep the short-lived HLS links private. These links allow a native player to load segments without an authorization header. Leave the variable unset to disable the conversion endpoints.
+The service needs a writable temporary directory. Budget for two simultaneous video streams, one additional job during a change of fix, and a separate text extraction. Each stream has a monitored 512 MiB temporary window. Inactive jobs expire after two minutes without requests. The app returns to the paused original after five minutes on a paused fix. The server also releases jobs after 15 minutes without segment requests.
+
+Keep each play on the same server process, including its initial PlaybackInfo request. The selected version is held in memory for up to four hours, with at most 512 selections per process. Probe and caption results have a separate five-minute, 16 MiB cache. Reading embedded text is limited to 64 MiB of input and 4 MiB of WebVTT. If extraction is too expensive, use local or external subtitles. Copying video requires an accessible Matroska or MP4 keyframe index. Unsupported or incomplete media stays on the current stream.
+
+Use HTTPS and keep short-lived HLS links private, including in access logs. The player can read a playlist or segment with the random job URL. Starting, renewing or stopping a job requires authentication. Leave the variable unset to disable the conversion endpoints.
 
 ### General settings
 

@@ -27,6 +27,7 @@ import type {
   ServerSubtitle,
 } from './engine';
 import { ownTrackLabel } from './controller';
+import { HLS, openHls } from './hls';
 import {
   canFullscreen,
   isFullscreen,
@@ -43,36 +44,6 @@ import {
 /** A cue would show `{\an8}`-style tags as text. */
 const cueText = (text: string) => text.replace(/\{\\[^}]*\}/g, '');
 
-/** HLS through a script, for a browser with no player for it, until the next file. */
-async function openHls(
-  el: HTMLVideoElement,
-  file: EngineFile,
-  current: () => boolean,
-  failed: (error: string) => void
-): Promise<{ destroy(): void } | null> {
-  const { default: Hls } = await import('hls.js/light');
-  if (!current()) return null;
-  if (!Hls.isSupported()) {
-    failed(browserCannot());
-    return null;
-  }
-  const hls = new Hls({
-    startPosition: file.source.IsInfiniteStream ? -1 : file.startMs / 1000,
-  });
-  hls.on(Hls.Events.ERROR, (_, data) => {
-    if (data.fatal)
-      failed(
-        t({
-          comment: 'Follows "Playback failed:"',
-          message: 'the stream stopped loading',
-        })
-      );
-  });
-  hls.loadSource(file.url);
-  hls.attachMedia(el);
-  return hls;
-}
-
 /** Null before the video says. */
 function bufferedAhead(el: HTMLVideoElement): number | null {
   const { buffered, currentTime } = el;
@@ -88,8 +59,6 @@ const browserCannot = () =>
     message:
       'this browser cannot play this version. Try another version, an external player or the desktop app.',
   });
-
-const HLS = 'application/vnd.apple.mpegurl';
 
 const LINK_TYPES = new Map([
   ['m3u8', HLS],
@@ -150,11 +119,12 @@ function trackElement(
  * layers over it; text shows as its text tracks.
  */
 export function videoEngine(
-  video: React.RefObject<HTMLVideoElement | null>,
-  originalSubtitles?: string | false
+  video: React.RefObject<HTMLVideoElement | null>
 ): EngineFactory {
   return (emit) => {
     let file: EngineFile | null = null;
+    // React clears the ref before the unmount effect closes a replaced player.
+    let attached: HTMLVideoElement | null = null;
     let subtitles: ServerSubtitle[] = [];
     let elements: HTMLTrackElement[] = [];
     let files: FileTrack[] = [];
@@ -340,6 +310,7 @@ export function videoEngine(
         dropHls();
         removeElements();
         file = next;
+        attached = el;
         subtitles = next.subtitles;
         delayMs = next.subtitleDelayMs;
         elements = subtitles.map((s) => trackElement(el, s));
@@ -347,10 +318,11 @@ export function videoEngine(
           el.volume = Math.min(1, next.volume.volume);
           el.muted = next.volume.muted;
         }
-        if (originalSubtitles !== false && readsOwnSubtitles(next.source)) {
+        const original = next.originalSubtitles ?? next;
+        if (original && readsOwnSubtitles(next.source)) {
           const opened = embeddedSubtitles(
-            originalSubtitles ?? next.url,
-            next.headers,
+            original.url,
+            original.headers,
             currentHost().fetchFile
           );
           embedded = opened;
@@ -390,7 +362,7 @@ export function videoEngine(
           pause: () => set({ paused: true }),
           play: () => set({ paused: false }),
           waiting: () => set({ waiting: true }),
-          canplay: () => set({ waiting: false }),
+          canplay: () => set({ waiting: false, paused: el.paused }),
           timeupdate: () => {
             embedded?.setPosition(el.currentTime * 1000, bufferedAhead(el));
             emit({
@@ -442,19 +414,25 @@ export function videoEngine(
         onFullscreen();
         el.autoplay = !next.paused;
         if (next.paused) set({ paused: true });
-        if (linkType(next.url) === HLS && !el.canPlayType(HLS))
-          void openHls(
+        if (linkType(next.url) === HLS) {
+          hls = openHls(
             el,
-            next,
-            () => file === next,
-            // One that never loaded, as from a site without CORS, is the link's fault.
-            (error) =>
-              emit({ type: 'failed', error, unsupported: !el.readyState })
-          ).then((opened) => {
-            if (file === next) hls = opened;
-            else opened?.destroy();
-          });
-        else el.src = next.url;
+            next.url,
+            next.source.IsInfiniteStream ? -1 : next.startMs / 1000,
+            (reason) =>
+              emit({
+                type: 'failed',
+                error:
+                  reason === 'unsupported'
+                    ? browserCannot()
+                    : t({
+                        comment: 'Follows "Playback failed:"',
+                        message: 'the stream stopped loading',
+                      }),
+                unsupported: !el.readyState,
+              })
+          );
+        } else el.src = next.url;
       },
       // Browsers keep a closed player in their media controls until its video drops the stream.
       close() {
@@ -463,7 +441,8 @@ export function videoEngine(
         dropHls();
         removeElements();
         file = null;
-        const el = video.current;
+        const el = attached;
+        attached = null;
         if (!el) return;
         el.pause();
         el.removeAttribute('src');

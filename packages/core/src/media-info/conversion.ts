@@ -68,18 +68,40 @@ async function reader(source: MediaSourceRecord, signal: AbortSignal) {
 export async function withConversionInput(
   source: MediaSourceRecord,
   signal: AbortSignal,
-  run: (url: string, info: MediaInfoRecord) => Promise<void>
+  run: (url: string, info: MediaInfoRecord) => Promise<void>,
+  cache?: {
+    probe(size: number): MediaInfoRecord | undefined;
+    saveProbe(size: number, info: MediaInfoRecord): void;
+  },
+  abortCaptionScan?: () => void
 ): Promise<void> {
   const file = await reader(source, signal);
   signal.throwIfAborted();
+  // Extracting one embedded text track can otherwise download a whole movie.
+  // Count across seeks, including the probe. Cancel the job so FFmpeg cannot
+  // return an apparently valid WebVTT with the later cues silently missing.
+  if (abortCaptionScan) {
+    let remaining = 64 * 1024 * 1024;
+    const onRead = file.onRead;
+    file.onRead = (bytes) => {
+      onRead?.(bytes);
+      remaining -= bytes;
+      if (remaining < 0 && !signal.aborted) abortCaptionScan();
+    };
+  }
   await withLoopbackUrl(file, async (url) => {
-    const info = await probeMediaInfo(
-      appConfig.mediaInfo.ffprobePath,
-      url,
-      signal,
-      true
-    );
-    if (!info) throw new Error('Unknown file');
+    let info = cache?.probe(file.size);
+    if (!info) {
+      info = await probeMediaInfo(
+        appConfig.mediaInfo.ffprobePath,
+        url,
+        signal,
+        true
+      );
+      if (!info) throw new Error('Unknown file');
+      signal.throwIfAborted();
+      cache?.saveProbe(file.size, info);
+    }
     signal.throwIfAborted();
     await run(url, info);
   });

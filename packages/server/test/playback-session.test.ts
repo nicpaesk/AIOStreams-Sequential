@@ -10,7 +10,7 @@ const info: MediaInfoRecord = {
   ],
 };
 const disconnected = new AbortController().signal;
-const fix = { mode: 'audio', automatic: 'ac3' } as const;
+const fix = { mode: 'video', stereo: true } as const;
 
 // Only allocating a session here. No child is started until the player
 // requests a valid segment.
@@ -78,5 +78,41 @@ describe('playback session lifetime', () => {
     await vi.advanceTimersByTimeAsync(121000);
     expect(sessionFor(b.id)).toBeUndefined();
     expect(signals[1].aborted).toBe(true);
+  });
+
+  it('only admits a replacement for the same owner and play, and a separate text extraction', async () => {
+    vi.stubEnv('COMPATIBILITY_FFMPEG', 'ffmpeg');
+    const { begin, sessionFor } =
+      await import('../src/routes/jellyfin/compatibility/session.js');
+    const open: Parameters<typeof begin>[2] = async (_, run) =>
+      run('http://127.0.0.1/only-this-source', info);
+    const start = (owner = 'user', playKey = 'p', replace?: string) =>
+      begin(owner, fix, open, disconnected, { replace, playKey });
+    const first = await start(),
+      second = await start();
+    if (!first || !second || !('id' in first) || !('id' in second))
+      throw new Error('sessions unavailable');
+    expect(first.hasAudio).toBe(true);
+    expect(await start('user', 'other', first.id)).toBeUndefined();
+    expect(await start('other', 'p', first.id)).toBeUndefined();
+    const onFailure = vi.fn();
+    await begin(
+      'user',
+      { mode: 'subtitle', subtitle: 0, burn: false },
+      open,
+      disconnected,
+      { onFailure }
+    );
+    expect(onFailure).toHaveBeenCalledWith('unsupported');
+    const replacement = await start('user', 'p', first.id);
+    if (!replacement || !('id' in replacement))
+      throw new Error('replacement unavailable');
+    expect(await start('user', 'p', first.id)).toBeUndefined();
+    expect(sessionFor(first.id)).toBeDefined();
+    const job = sessionFor(replacement.id)!;
+    expect(await job.prepare(0, AbortSignal.abort())).toBe(false);
+    expect(sessionFor(replacement.id)).toBeUndefined();
+    sessionFor(first.id)?.stop();
+    sessionFor(second.id)?.stop();
   });
 });

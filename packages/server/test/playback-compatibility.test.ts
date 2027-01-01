@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { MediaInfoRecord } from '@aiostreams/core';
 import {
+  cutsFor,
   hlsArgs,
   planFor,
   playlist,
@@ -71,26 +72,56 @@ describe('compatibility conversion', () => {
       bitDepth: 10,
       colorTransfer: 'smpte2084',
     });
+    info.tracks[1].codec = 'aac';
+    expect(planFor(info, { mode: 'colours' })).toBeUndefined();
+    Object.assign(info.tracks[0], {
+      colorPrimaries: 'bt2020',
+      colorSpace: 'bt2020nc',
+    });
+    expect(planFor(info, { mode: 'video' })).toBeUndefined();
+    expect(
+      planFor(info, { mode: 'subtitle', subtitle: 1, burn: true })
+    ).toBeUndefined();
+    expect(
+      planFor(info, {
+        mode: 'subtitle',
+        subtitle: 1,
+        burn: true,
+        allowToneMap: true,
+      })?.toneMap
+    ).toBe(true);
     const plan = planFor(info, { mode: 'colours' })!;
     expect(plan.toneMap).toBe(true);
     const args = hlsArgs('http://127.0.0.1/source', plan, 0).join(' ');
     expect(args).toContain('tonemap=');
     expect(args).toContain('-c:a copy');
     expect(args).not.toMatch(/ -s | -b:v | -maxrate |(?:^|[, ])scale=/);
-    expect(planFor(info, { mode: 'audio' })?.toneMap).toBe(false);
+    expect(planFor(info, { mode: 'audio' })).toBeUndefined();
     Object.assign(info.tracks[0], { dvProfile: 5 });
     expect(planFor(info, { mode: 'colours' })).toBeUndefined();
     expect(planFor(info, { mode: 'video' })).toBeUndefined();
   });
   it('only burns explicitly selected image subtitles', () => {
     const info = movie();
-    expect(planFor(info, { mode: 'subtitle', subtitle: 0 })).toMatchObject({
+    expect(
+      planFor(info, { mode: 'subtitle', subtitle: 0, burn: false })
+    ).toMatchObject({
       text: 3,
       encode: false,
     });
-    const plan = planFor(info, { mode: 'subtitle', subtitle: 1 })!;
+    expect(planFor(info, { mode: 'subtitle', subtitle: 1 })).toBeUndefined();
+    expect(
+      planFor(info, { mode: 'subtitle', subtitle: 1, burn: false })
+    ).toBeUndefined();
+    expect(
+      planFor(info, { mode: 'subtitle', subtitle: 0, burn: true })
+    ).toBeUndefined();
+    info.tracks[1].codec = 'aac';
+    const plan = planFor(info, { mode: 'subtitle', subtitle: 1, burn: true })!;
     expect(plan).toMatchObject({ picture: 5, encode: true, stereo: false });
-    expect(hlsArgs('input', plan, 0).join(' ')).toContain('[0:5]overlay');
+    expect(hlsArgs('input', plan, 0).join(' ')).toContain(
+      '[0:5]scale=3840:2160:flags=bilinear[sub];[base][sub]overlay'
+    );
     expect(planFor(info, { mode: 'subtitle', subtitle: 2 })).toBeUndefined();
     expect(planFor(info, { mode: 'audio' })?.picture).toBeUndefined();
   });
@@ -101,10 +132,64 @@ describe('compatibility conversion', () => {
     expect(
       planFor({ ...movie(), duration: Infinity }, { mode: 'video' })
     ).toBeUndefined();
-    const args = hlsArgs('local', planFor(movie(), { mode: 'remux' })!, 4).join(
-      ' '
-    );
+    const args = hlsArgs(
+      'local',
+      planFor(movie(), { mode: 'video', stereo: true })!,
+      4
+    ).join(' ');
     expect(args).toContain('-ss 24');
-    expect(args).toContain('-start_number 4');
+    expect(args).toContain('-segment_start_number 4');
+  });
+
+  it('keeps a copied AVC track on its own sync sample grid and ignores a late subtitle', () => {
+    const info = movie();
+    info.tracks[0].duration = 48;
+    const plan = planFor(info, { mode: 'audio' })!;
+    const cuts = cutsFor(
+      plan.duration,
+      [0.005, 10.005, 20.005, 30.005, 40.005]
+    );
+    expect(cuts).toEqual([0, 10, 20, 30, 40, 48]);
+    const manifest = playlist(plan.duration, cuts);
+    expect(manifest).toContain('#EXT-X-TARGETDURATION:10');
+    expect(manifest).toContain('#EXTINF:8.0000,\n4.ts\n#EXT-X-ENDLIST');
+    const args = hlsArgs('input', plan, 2, cuts).join(' ');
+    expect(args).toContain('-segment_times 10.0000,20.0000');
+    expect(args).not.toMatch(/copyinkf|split_by_time/);
+    expect(() => cutsFor(48, [0])).toThrow();
+    expect(() => cutsFor(48, [0, 20, 10])).toThrow();
+  });
+  it('validates requested codecs and preserves only compatible audio', () => {
+    const info = movie();
+    const body = {
+      mode: 'subtitle',
+      subtitle: 1,
+      burn: true,
+      audio: 0,
+      audioCodec: 'dts',
+      subtitleCodec: 'hdmv_pgs_subtitle',
+      allowToneMap: false,
+      stereo: true,
+    };
+    expect(readFix(body)).toMatchObject(body);
+    expect(readFix({ ...body, burn: undefined })).toBeUndefined();
+    expect(readFix({ ...body, allowToneMap: 'false' })).toBeUndefined();
+    expect(readFix({ ...body, audioCodec: 'dts -map' })).toBeUndefined();
+    const fix = readFix(body)!;
+    expect(planFor(info, fix)).toMatchObject({ picture: 5, stereo: true });
+    expect(planFor(info, { ...fix, audioCodec: 'aac' })).toBeUndefined();
+    expect(planFor(info, { ...fix, subtitleCodec: 'subrip' })).toBeUndefined();
+    expect(planFor(info, { mode: 'remux' })).toBeUndefined();
+    expect(planFor(info, { mode: 'video' })).toBeUndefined();
+    Object.assign(info.tracks[1], { codec: 'aac', profile: 'ELD' });
+    expect(planFor(info, { mode: 'remux' })).toBeUndefined();
+    info.tracks[1].profile = 'LC';
+    expect(planFor(info, { mode: 'remux' })).toMatchObject({
+      channels: 6,
+      stereo: false,
+    });
+    info.tracks[0].codec = 'hevc';
+    expect(planFor(info, { mode: 'remux' })).toBeUndefined();
+    expect(planFor(info, { mode: 'video' })).toMatchObject({ encode: true });
   });
 });

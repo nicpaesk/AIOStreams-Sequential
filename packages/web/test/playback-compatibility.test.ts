@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SourceInfo } from '../src/lib/jellyfin/types';
 import {
   audioFix,
+  equivalentAudio,
   hintFor,
   inspectPlayer,
   missingAudio,
@@ -94,6 +95,35 @@ describe('device-local playback decisions', () => {
     const movie = source();
     movie.aiostreams!.compatibility = false;
     expect(audioFix(movie, caps)).toBeUndefined();
+  });
+  it('never promotes mixed, unknown or explicitly unsupported audio tags to likely', () => {
+    const movie = source('ac3');
+    movie.aiostreams!.audioTags = ['ac3', 'dts'];
+    expect(hintFor(movie, caps)).toBeUndefined();
+    movie.aiostreams!.audioTags = ['ac3', 'unknown'];
+    expect(hintFor(movie, caps)).toBeUndefined();
+  });
+
+  it('prefers one equivalent track while preserving language, role and original audio', () => {
+    const first = { Codec: 'dts', Language: 'eng' };
+    const aac = { Codec: 'aac', Language: 'eng' };
+    expect(equivalentAudio([first, aac], 0)).toBe(1);
+    expect(equivalentAudio([first, aac, aac], 0)).toBeUndefined();
+    for (const other of [
+      { Language: 'fra' },
+      { IsOriginal: true },
+      { IsHearingImpaired: true },
+      { Title: 'Director commentary' },
+      { DisplayTitle: 'English AAC Commentary' },
+      { DisplayTitle: 'English AAC Audio Description' },
+      { DisplayTitle: 'English Dub' },
+    ]) {
+      expect(equivalentAudio([first, { ...aac, ...other }], 0)).toBeUndefined();
+      expect(equivalentAudio([{ ...first, ...other }, aac], 0)).toBeUndefined();
+    }
+    expect(
+      equivalentAudio([{ Codec: 'dts' }, { Codec: 'aac' }], 0)
+    ).toBeUndefined();
   });
   it('requires an actual subtitle track and recognises text and pictures', () => {
     expect(subtitleKind('hdmv_pgs_subtitle')).toBe('picture');

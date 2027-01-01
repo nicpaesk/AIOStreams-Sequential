@@ -606,7 +606,7 @@ export function Versions({
                       )}
                     >
                       {hint === 'likely'
-                        ? t`Likely to play here`
+                        ? t`Listed codecs look compatible`
                         : hint === 'audio'
                           ? t`Audio may not play here`
                           : t`Video may not play here`}

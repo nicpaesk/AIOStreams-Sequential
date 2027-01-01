@@ -15,7 +15,7 @@ import {
   requestOrigin,
   resolveConfig,
 } from './context.js';
-import { ffmpeg } from './compatibility/session.js';
+import { readiness } from './compatibility/readiness.js';
 import { relayMode } from '../../party/mode.js';
 import { prefsScope } from './preferences.js';
 
@@ -56,12 +56,14 @@ const FEATURES = {
   parties: 1,
   /** CORS lets the `X-AIOStreams-*` headers through. */
   clientHints: 1,
-  ...(ffmpeg && { compatibility: 1 }),
 } as const;
 
 export async function publicInfo(req: Request) {
   const addressed = addressedConfig(req);
-  const config = await configOf(req);
+  const [config, modes] = await Promise.all([
+    configOf(req),
+    readiness(appConfig.mediaInfo.ffprobePath),
+  ]);
   return {
     LocalAddress: `${requestOrigin(req)}${req.baseUrl}`.replace(/\/$/, ''),
     ServerName: config?.addonName || serverName(),
@@ -75,7 +77,7 @@ export async function publicInfo(req: Request) {
       pinSignIn: appConfig.jellyfin.pinSignIn && !!mountOf(req),
       /** A user's own sign-in address, which signs in that user alone. */
       personal: !!req.jfMount?.profile,
-      features: FEATURES,
+      features: { ...FEATURES, ...(modes && { compatibility: 2 }) },
       // Not Branding's CustomCss, which stock clients apply too.
       css: appConfig.branding.appCustomCss || null,
       community: appConfig.community.url,

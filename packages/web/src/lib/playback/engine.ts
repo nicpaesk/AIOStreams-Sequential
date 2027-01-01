@@ -36,6 +36,8 @@ export interface EngineTrack extends Track {
 
 export interface EngineFile {
   url: string;
+  /** A replacement may omit the original file's own tracks or burn one in. */
+  originalSubtitles?: { url: string; headers?: Record<string, string> } | false;
   headers?: Record<string, string>;
   startMs: number;
   /** Opens without playing. */

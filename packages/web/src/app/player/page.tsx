@@ -57,6 +57,7 @@ import {
 import { usePlayer } from '@/lib/playback/use-player';
 import type { EngineFactory, StatsRow } from '@/lib/playback/engine';
 import { videoEngine } from '@/lib/playback/video';
+import { observePlayback } from '@/lib/playback/verify-repair';
 import { playsWithWebGpu } from '@/lib/playback/player-choice';
 import { webGpuEngine } from '@/lib/playback/webgpu';
 import {
@@ -73,9 +74,10 @@ import {
   useShowTrackPicks,
   withShowPick,
 } from '@/lib/playback/show-tracks';
-import type {
-  PlayerOptions,
-  PlayerController,
+import {
+  readyForControls,
+  type PlayerOptions,
+  type PlayerController,
 } from '@/lib/playback/controller';
 import {
   settings,
@@ -158,6 +160,8 @@ import { useLatest } from '@/hooks/use-latest';
 import { openPartySheet } from '@/features/party/sheet-state';
 import { usePlaylistEdits, usePlaylistName } from '@/lib/playlists';
 
+type CoverState = 'opening' | 'switching' | 'hidden';
+
 interface PlayerProps {
   mini: boolean;
   item: BaseItemDto;
@@ -172,7 +176,7 @@ interface PlayerProps {
   /** A version the app's engine streams, where it serves it. */
   engine?: { url: string; stream?: EngineStream };
   /** Whether the cover still hides the player, until its first frame. */
-  onCovered(covered: boolean): void;
+  onCovered(state: CoverState): void;
   /** The playlist it was started from. */
   playlist?: string;
   onQuality?(bitrate: number, positionMs: number): void;
@@ -265,7 +269,7 @@ export function PlayerPage({
     (at: number) => setRestart((r) => ({ at, n: (r?.n ?? 0) + 1 })),
     []
   );
-  const [covered, setCovered] = React.useState(true);
+  const [cover, setCovered] = React.useState<CoverState>('opening');
   const sources = local ? [local.source!] : playableSources(info.data);
   const source = named ? sources.find((s) => s.Id === named) : sources[0];
   const channel = item.data?.Type === 'TvChannel';
@@ -303,7 +307,8 @@ export function PlayerPage({
     !playing.source.IsInfiniteStream
       ? playing.source
       : undefined;
-  const standby = useStandby(client, itemId, fromLink, covered);
+  // A switch keeps its source. Don't race it against another version.
+  const standby = useStandby(client, itemId, fromLink, cover === 'opening');
   const winner = won ?? standby;
   // A later version that won plays under its own id, which switching versions goes by.
   React.useEffect(() => {
@@ -374,7 +379,7 @@ export function PlayerPage({
       {!mini && (
         <Cover
           item={item.data}
-          hidden={!!playing && !covered}
+          hidden={!!playing && cover === 'hidden'}
           status={
             engine.status ??
             (!sourceId && !playing && loading
@@ -511,111 +516,122 @@ function useNextVersion(
     return true;
   };
 }
-/** Reports the playback the way a Jellyfin client does once it starts. */
-function useReporting(
-  player: PlayerController,
-  {
-    item,
-    source,
-    playSessionId,
-  }: Pick<PlayerProps, 'item' | 'source' | 'playSessionId'>
-) {
+/**
+ * A compatibility switch replaces the decoder, but it is still the same play.
+ * Keep the last working playhead until its replacement has actually opened.
+ */
+function useReporting({
+  item,
+  source,
+  playSessionId,
+}: Pick<PlayerProps, 'item' | 'source' | 'playSessionId'>) {
   const { client, user } = useSession();
-  const state = React.useRef(player.state);
-  state.current = player.state;
-  const tracks = useLatest(() => {
-    const streams = source.MediaStreams ?? [];
-    return {
-      audio: indexForTrack(
-        streams,
-        player.audioTracks,
-        'audio',
-        player.state.audio
-      ),
-      subtitle: indexForTrack(
-        streams,
-        player.subtitleTracks,
-        'subtitle',
-        player.state.subtitle
-      ),
-    };
-  });
-  const reporter = React.useRef<PlaybackReporter | null>(null);
-  const refreshAll = useRefreshAll();
-  const refresh = React.useRef(refreshAll);
-  refresh.current = refreshAll;
-  const { started, paused, stream } = player.state;
-  const session = stream ? stream.playSessionId : playSessionId;
-  const liveStreamId = stream?.liveStreamId;
-  const transcoded = !!stream;
-  // A server that sends the object without the feature numbers versions by position.
+  const active = React.useRef<{
+    reporter: PlaybackReporter;
+    view: { player: PlayerController; repair?: Repair };
+  } | null>(null);
+  const refresh = useLatest(useRefreshAll());
+  const live = !!source.IsInfiniteStream;
   const lasting = useFeature('versions') || !source.aiostreams;
 
   React.useEffect(() => {
-    if (started && lasting) lastVersions.set(item.Id!, lastVersionOf(source));
-  }, [started, lasting, item.Id, source]);
-  React.useEffect(() => {
-    if (started && item.Type === 'TvChannel')
-      noteChannelPlayed(user.Id!, item.Id!);
-  }, [started, user.Id, item.Type, item.Id]);
+    const onHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) void active.current?.reporter.stop();
+    };
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      void active.current?.reporter.stop().then(() => {
+        if (!live) refresh.current();
+      });
+      active.current = null;
+    };
+  }, [client, item.Id, source.Id, user.Id, live, refresh]);
 
-  const live = !!source.IsInfiniteStream;
-  React.useEffect(() => {
-    if (!started) return;
-    const current = new PlaybackReporter(
+  const observe = (player: PlayerController, repair?: Repair) => {
+    const { started, stream, paused, audio, subtitle } = player.state;
+    const previous = active.current;
+    if (!started && (!previous || !readyForControls(player.state))) return;
+    if (previous) {
+      const before = previous.view.player.state;
+      // Jellyfin's own server conversions can create a new session.
+      if (
+        before.stream?.playSessionId === stream?.playSessionId &&
+        before.stream?.liveStreamId === stream?.liveStreamId
+      ) {
+        const switched = previous.view.repair !== repair;
+        previous.view.player = player;
+        previous.view.repair = repair;
+        const { reporter } = previous;
+        if (before.paused !== paused)
+          reporter.progress(paused ? 'Pause' : 'Unpause');
+        // Engine-local track IDs change even when the viewer's picks don't.
+        if (switched) reporter.progress('TimeUpdate');
+        else {
+          if (before.audio !== audio) reporter.progress('AudioTrackChange');
+          if (before.subtitle !== subtitle)
+            reporter.progress('SubtitleTrackChange');
+        }
+        return;
+      }
+      void previous.reporter.stop();
+    }
+    if (lasting) lastVersions.set(item.Id!, lastVersionOf(source));
+    if (item.Type === 'TvChannel') noteChannelPlayed(user.Id!, item.Id!);
+    const view = { player, repair };
+    const streams = source.MediaStreams ?? [];
+    const originals = streams.filter((s) => !s.IsExternal);
+    const audioStreams = originals.filter((s) => s.Type === 'Audio');
+    const subtitleStreams = originals.filter((s) => s.Type === 'Subtitle');
+    const reporter = new PlaybackReporter(
       client,
       {
         itemId: item.Id!,
         mediaSourceId: source.Id!,
-        playSessionId: session,
+        playSessionId: stream ? stream.playSessionId : playSessionId,
         userId: user.Id,
         live,
-        transcode: transcoded ? { liveStreamId } : undefined,
+        transcode: stream ? { liveStreamId: stream.liveStreamId } : undefined,
       },
-      () => ({
-        ms: player.playhead.positionMs,
-        paused: state.current.paused,
-        durationMs: state.current.durationMs,
-        ...tracks.current(),
-      })
+      () => {
+        const { player, repair } = view;
+        const { state } = player;
+        return {
+          ms: player.playhead.positionMs,
+          paused: state.paused,
+          durationMs: state.durationMs,
+          method: repair?.id
+            ? repair.mode === 'remux' && !repair.stereo
+              ? 'remux'
+              : 'transcode'
+            : undefined,
+          audio:
+            repair?.id && repair.audio !== undefined
+              ? (audioStreams[repair.audio]?.Index ?? undefined)
+              : indexForTrack(
+                  streams,
+                  player.audioTracks,
+                  'audio',
+                  state.audio
+                ),
+          subtitle:
+            repair?.id && repair.mode.startsWith('sub:')
+              ? (subtitleStreams[Number(repair.mode.slice(4))]?.Index ??
+                undefined)
+              : indexForTrack(
+                  streams,
+                  player.subtitleTracks,
+                  'subtitle',
+                  state.subtitle
+                ),
+        };
+      }
     );
-    current.start();
-    reporter.current = current;
-    const onHide = () => void current.stop();
-    window.addEventListener('pagehide', onHide);
-    return () => {
-      window.removeEventListener('pagehide', onHide);
-      // The position it leaves is what the pages behind offer to resume; live keeps none.
-      void current.stop().then(() => {
-        if (!live) refresh.current();
-      });
-      reporter.current = null;
-    };
-  }, [
-    started,
-    client,
-    user.Id,
-    item.Id,
-    source.Id,
-    session,
-    live,
-    transcoded,
-    liveStreamId,
-  ]);
-
-  React.useEffect(() => {
-    reporter.current?.progress(paused ? 'Pause' : 'Unpause');
-  }, [paused]);
-
-  const { audio, subtitle } = player.state;
-  React.useEffect(() => {
-    reporter.current?.progress('AudioTrackChange');
-  }, [audio]);
-  React.useEffect(() => {
-    reporter.current?.progress('SubtitleTrackChange');
-  }, [subtitle]);
-
-  return React.useCallback(() => reporter.current?.finish(), []);
+    active.current = { reporter, view };
+    reporter.start();
+  };
+  const finish = React.useCallback(() => active.current?.reporter.finish(), []);
+  return { observe, finish };
 }
 
 function Failure({
@@ -883,6 +899,8 @@ function useShownSegments(
  */
 function Player(props: PlayerProps) {
   const [repair, change] = useRepairSession();
+  const reporting = useReporting(props);
+  const addedSubtitles = React.useRef<File[]>([]);
   return (
     <Playback
       {...props}
@@ -890,16 +908,84 @@ function Player(props: PlayerProps) {
       startMs={repair?.at ?? props.startMs}
       repair={repair}
       change={change}
+      reporting={reporting}
+      addedSubtitles={addedSubtitles}
     />
   );
+}
+
+/** The real player still has to open the verified rendition. A cold start
+ * can fail even after a successful check (decoder limits, expired media).
+ * Restore once, and leave the original in manual mode to avoid a loop. */
+function useRepairStartup(
+  repair: Repair | undefined,
+  change: (next: Repair) => void,
+  player: PlayerController,
+  video: React.RefObject<HTMLVideoElement | null>
+) {
+  const latest = useLatest(player);
+  const settled = React.useRef(false);
+  const { error, loaded, paused } = player.state;
+  const awaitingPlay = loaded && paused;
+  React.useEffect(() => {
+    if (!repair?.id || settled.current) return;
+    const rollback = () => {
+      if (settled.current) return;
+      settled.current = true;
+      const { state, playhead } = latest.current;
+      change({
+        mode: 'original',
+        at: state.loaded ? playhead.positionMs : repair.at,
+        paused: state.loaded ? state.paused : repair.paused,
+        rate: state.loaded ? state.rate : repair.rate,
+        audioId: repair.audioId,
+        subtitleId: repair.subtitleId,
+      });
+      toast.error(t`The fix couldn’t play. Returning to the original stream.`);
+    };
+    if (error) return rollback();
+    // A paused replacement may wait indefinitely for the viewer to press Play.
+    if (awaitingPlay) return;
+    const timeout = setTimeout(rollback, 20_000);
+    let observe: ReturnType<typeof observePlayback> | undefined;
+    const poll = setInterval(() => {
+      if (settled.current) return;
+      const { state, htmlVideo } = latest.current;
+      if (!state.started || state.waiting || state.paused) return;
+      if (htmlVideo) {
+        const el = video.current;
+        if (!el || el.seeking || el.readyState < 2) return;
+        observe ??= observePlayback(
+          el,
+          !!repair.expectAudio,
+          !!repair.automatic
+        );
+        // Where counters are unavailable, retain the parser evidence from preflight.
+        const result = observe(true);
+        if (result === 'waiting') return;
+        if (result === 'failed') return rollback();
+      }
+      settled.current = true;
+      clearTimeout(timeout);
+      clearInterval(poll);
+      if (repair.automatic) toast.info(t`Playing with stereo audio.`);
+      else if (repair.toneMapped)
+        toast.info(t`Playing in SDR at the original resolution.`);
+    }, 100);
+    return () => {
+      clearTimeout(timeout);
+      clearInterval(poll);
+    };
+  }, [repair, change, latest, video, error, awaitingPlay]);
 }
 
 function Playback({
   repair,
   change,
+  reporting,
+  addedSubtitles,
   item,
   source,
-  playSessionId,
   startMs,
   prefs,
   launched,
@@ -911,7 +997,12 @@ function Playback({
   mini,
   onQuality,
   onReload,
-}: PlayerProps & { repair?: Repair; change(next: Repair): void }) {
+}: PlayerProps & {
+  repair?: Repair;
+  change(next: Repair): void;
+  reporting: ReturnType<typeof useReporting>;
+  addedSubtitles: React.RefObject<File[]>;
+}) {
   const { client, user } = useSession();
   const video = React.useRef<HTMLVideoElement>(null);
   const [hostPlayer] = React.useState(() => currentHost().player);
@@ -919,16 +1010,7 @@ function Playback({
   // A version the server converts plays its conversion; one the page's
   // engines can't read goes to it last.
   const [engines] = React.useState((): EngineFactory[] => {
-    if (repair?.id)
-      return [
-        hostPlayer ??
-          videoEngine(
-            video,
-            repair.mode.startsWith('sub:')
-              ? false
-              : directUrl(client, item.Id!, source)
-          ),
-      ];
+    if (repair?.id) return [hostPlayer ?? videoEngine(video)];
     const page = () => videoEngine(video);
     if (local?.local || youTube || engine)
       return hostPlayer ? [hostPlayer] : pageEngines(video);
@@ -1021,6 +1103,15 @@ function Playback({
   const own = usePlayer(engines, {
     client,
     item,
+    addedSubtitles: hostPlayer ? undefined : addedSubtitles,
+    originalSubtitles: repair?.id
+      ? repair.mode.startsWith('sub:')
+        ? false
+        : {
+            url: directUrl(client, item.Id!, source),
+            headers: requiredHeaders(source),
+          }
+      : undefined,
     resumeTracks: repair
       ? {
           rate: repair.rate,
@@ -1062,6 +1153,7 @@ function Playback({
     pictures: fromServer.pictures,
   });
   const player = usePartyPlayer(own, playlistItemId);
+  useRepairStartup(repair, change, player, video);
   const fixPlayback = useRepair(
     item.Id!,
     source,
@@ -1107,11 +1199,9 @@ function Playback({
         : undefined,
     [playlistItemId, playForParty, queued]
   );
-  const finish = useReporting(
-    repair?.id
-      ? { ...player, state: { ...player.state, stream: { playSessionId } } }
-      : player,
-    { item, source, playSessionId }
+  React.useEffect(
+    () => reporting.observe(player, repair),
+    [reporting, player, repair]
   );
   const next = useUpNextPrompt({
     item,
@@ -1121,7 +1211,7 @@ function Playback({
     onBack: stop,
     group,
     playlist,
-    finish,
+    finish: reporting.finish,
   });
   connect(next);
   const switchVersion = useSwitchVersion(item, source, player, next.playlist);
@@ -1162,8 +1252,13 @@ function Playback({
   const launchedName = launched?.name ?? '';
   const failure = player.state.error ?? '';
   const pip = useAppPip();
-  const covered = !pip && (!player.state.started || !!launched);
-  React.useLayoutEffect(() => onCovered(covered), [covered, onCovered]);
+  const cover: CoverState =
+    pip || (readyForControls(player.state) && !launched)
+      ? 'hidden'
+      : repair
+        ? 'switching'
+        : 'opening';
+  React.useLayoutEffect(() => onCovered(cover), [cover, onCovered]);
   return (
     <PlayerSurface
       video={hostPlayer ? undefined : video}
@@ -1193,11 +1288,7 @@ function Playback({
               source={source}
               message={t`Playback failed: ${failure}`}
               onVersions={switchVersion}
-              fix={
-                repair?.id || player.state.decodeFailure
-                  ? fixPlayback
-                  : undefined
-              }
+              fix={fixPlayback}
               retry={player.retry}
               zap={zap}
             />
@@ -1378,7 +1469,7 @@ export function PlayerSurface({
                   className={cn(
                     'h-full w-full bg-black transition-opacity duration-700 ease-out',
                     mini || inWindow ? 'object-contain' : OBJECT_FIT[fit],
-                    !player.state.started && 'opacity-0'
+                    !readyForControls(player.state) && 'opacity-0'
                   )}
                   autoPlay
                   playsInline

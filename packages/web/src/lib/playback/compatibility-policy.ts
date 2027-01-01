@@ -1,4 +1,4 @@
-import type { SourceInfo } from '@/lib/jellyfin/types';
+import type { MediaStream, SourceInfo } from '@/lib/jellyfin/types';
 
 export type Support = 'yes' | 'no' | 'unknown';
 export type Capabilities = {
@@ -137,12 +137,45 @@ export function hintFor(source: SourceInfo, caps?: Capabilities) {
   );
   if (video === 'no') return 'video';
   if (audio.length && audio.every((a) => a === 'no')) return 'audio';
-  if (video === 'yes' && audio.includes('yes')) return 'likely';
+  if (video === 'yes' && audio.length && audio.every((a) => a === 'yes'))
+    return 'likely';
+}
+
+/** Only substitute a listed track with a known matching language and role.
+ * Titles are not standardized, so decline uncertain matches and extras. */
+export function equivalentAudio(tracks: MediaStream[], at: number) {
+  const selected = tracks[at];
+  const lang = selected?.Language?.toLowerCase();
+  if (
+    !lang ||
+    /^(und|mul|zxx|unknown)$/.test(lang) ||
+    codecName(selected.Codec) === 'aac'
+  )
+    return;
+  const title = (s: MediaStream) => s.Title?.trim().toLowerCase() || '';
+  const specialRole = (s: MediaStream) =>
+    /comment|descrip|narrat|isolated|karaoke|\b(ad|visually impaired|dub|dubbed|forced)\b/i.test(
+      [s.Title, s.DisplayTitle].join(' ')
+    );
+  if (specialRole(selected)) return;
+  const choices = tracks
+    .map((track, index) => ({ track, index }))
+    .filter(
+      ({ track }) =>
+        codecName(track.Codec) === 'aac' &&
+        track.Language?.toLowerCase() === lang &&
+        !!track.IsHearingImpaired === !!selected.IsHearingImpaired &&
+        !!track.IsOriginal === !!selected.IsOriginal &&
+        !specialRole(track) &&
+        title(track) === title(selected)
+    );
+  return choices.length === 1 ? choices[0].index : undefined;
 }
 
 export function audioFix(source: SourceInfo, caps?: Capabilities) {
   if (
     !source.aiostreams?.compatibility ||
+    source.aiostreams.compatibilityModes?.audio === false ||
     source.aiostreams.mediaInfoQuality !== 'probe' ||
     caps?.engine !== 'browser' ||
     !caps.hls ||

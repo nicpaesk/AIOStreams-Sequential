@@ -9,7 +9,7 @@ import { subtitleType, type SubtitleFacts } from '@/lib/subtitles/tracks';
 import { tagName } from '@/lib/languages';
 import type { Playhead } from './playhead';
 import type { Open, ThumbnailFeed } from './thumbnails';
-import type { PlannedSkip, StatsRow, VideoFrame } from './engine';
+import type { EngineFile, PlannedSkip, StatsRow, VideoFrame } from './engine';
 import type { PlaybackPrefs } from '@/lib/jellyfin/user-config';
 import type { EngineStream } from '@/lib/streams';
 import type {
@@ -58,6 +58,10 @@ export interface PlayerState {
   /** In the engine's own picture-in-picture window, not on the page. */
   pictureInPicture?: boolean;
 }
+
+/** An intentionally paused file, or blocked autoplay, must still offer Play. */
+export const readyForControls = (state: PlayerState) =>
+  state.started || (state.loaded && state.paused);
 
 /** What some players add to what a browser's video can do. */
 /** `anyFormat`: opens any container and codec. */
@@ -188,6 +192,9 @@ export interface QueuedItem {
 }
 
 export interface PlayerOptions {
+  /** Temporary subtitle files shared only by the page players for this play. */
+  addedSubtitles?: { current: File[] };
+  originalSubtitles?: EngineFile['originalSubtitles'];
   resumeTracks?: {
     audio?: string | null;
     subtitle?: string | null;

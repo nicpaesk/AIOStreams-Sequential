@@ -6,12 +6,14 @@ export const MEDIA_INFO_VERSION = 1;
  * Raise for a compatible prober change instead: nothing is probed again, and
  * on the community site a newer minor's record replaces an older one's.
  */
-export const MEDIA_INFO_MINOR = 1;
+export const MEDIA_INFO_MINOR = 2;
 
 const text = z.string().max(512).optional();
 const count = z.number().nonnegative().optional();
 
 const commonTrack = {
+  /** Seconds, when reported by the stream or Matroska track tags. */
+  duration: count,
   /** Stream index in the container, across every track type. */
   index: z.number().int().nonnegative(),
   codec: text,

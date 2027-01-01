@@ -346,8 +346,9 @@ export const avPlayEngine: EngineFactory = (emit) => {
       textTracks = [];
       prepared = false;
       lost.clear();
-      if (readsOwnSubtitles(next.source)) {
-        const opened = embeddedSubtitles(next.url, next.headers);
+      const original = next.originalSubtitles ?? next;
+      if (original && readsOwnSubtitles(next.source)) {
+        const opened = embeddedSubtitles(original.url, original.headers);
         embedded = opened;
         void opened.subtitles.then((found) => {
           if (embedded !== opened) return;
@@ -388,7 +389,7 @@ export const avPlayEngine: EngineFactory = (emit) => {
           emit({ type: 'loaded' });
         });
         if (next.startMs) seekTo(next.startMs);
-        if (next.paused) return report({ paused: true });
+        if (next.paused) return report({ paused: true, waiting: false });
         run(() => {
           av.play();
           report({ paused: false });

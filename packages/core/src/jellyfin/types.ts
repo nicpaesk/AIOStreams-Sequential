@@ -66,6 +66,15 @@ export interface AiostreamsSourceExtension {
   mediaInfoQuality?: string;
   /** The server can read this version for an on-demand playback fix. */
   compatibility?: boolean;
+  compatibilityKey?: string;
+  compatibilityModes?: {
+    audio: boolean;
+    remux: boolean;
+    video: boolean;
+    colours: boolean;
+    picture: boolean;
+    text: boolean;
+  };
   filename?: string;
   folderName?: string;
   editions?: string[];

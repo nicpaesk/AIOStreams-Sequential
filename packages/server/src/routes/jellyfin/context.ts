@@ -1,3 +1,4 @@
+import { isRepairMediaRead } from './compatibility/sources.js';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   AIOStreams,
@@ -439,8 +440,10 @@ const ANONYMOUS_OK = [
   /^\/web\/manifest\.json$/i,
 ];
 
-export function isAnonymousOk(path: string): boolean {
-  return ANONYMOUS_OK.some((re) => re.test(path));
+export function isAnonymousOk(path: string, method?: string): boolean {
+  return (
+    isRepairMediaRead(method, path) || ANONYMOUS_OK.some((re) => re.test(path))
+  );
 }
 
 /**
@@ -667,7 +670,7 @@ export const jellyfinContext: RequestHandler = async (req, res, next) => {
     }
 
     if (!uuid || !encryptedPassword) {
-      if (isAnonymousOk(req.path)) {
+      if (isAnonymousOk(req.path, req.method)) {
         req.jfClient = client;
         next();
         return;
@@ -691,7 +694,7 @@ export const jellyfinContext: RequestHandler = async (req, res, next) => {
       return;
     }
     if (!ctx) {
-      if (isAnonymousOk(req.path)) {
+      if (isAnonymousOk(req.path, req.method)) {
         req.jfClient = client;
         next();
         return;
